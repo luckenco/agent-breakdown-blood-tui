@@ -621,7 +621,7 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
 
     // B2: ModelDetail modal is visibly rendered and swallows background clicks/messages
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
-    assert app.contains("Detail:") && app.contains("Esc: close")
+    assert app.contains("openai/m3") && app.contains("Esc close")
     let prev_range = state.range_idx
     let _ = tui_state_update(mut state, .SetRange { idx: 3 })
     assert state.range_idx == prev_range
@@ -659,7 +659,7 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
     let _ = dispatch_test_key(mut app, mut state, 'd', 0)
     assert state.modal is .DayInspector { .. }
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
-    assert app.contains("Day Inspector:") && app.contains("Esc: close")
+    assert app.contains(day_num_to_key(state.selected_day_num)) && app.contains("Esc close")
     let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
     assert state.modal is .None
 
@@ -691,7 +691,7 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
     let _ = dispatch_test_key(mut app, mut state, '?', terminal.MOD_SHIFT)
     assert state.modal is .Help
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
-    assert app.contains("Keybindings")
+    assert app.contains("Keyboard Shortcuts")
     let _ = dispatch_test_key(mut app, mut state, '1', 0)
     assert state.range_idx == prev_range
     let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
@@ -819,7 +819,7 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     }
     let r_huge = build_all_ranges([s_huge], today, "all", .Model)
     let (_, eff_huge) = group_entries_for_kind(r_huge.r7, .Tokens)
-    assert eff_huge > (huge.to_f64() * 6.5)
+    assert eff_huge == 7.0 * huge.to_f64()
     let pal_huge = choose_palette(r_huge.r7, .Tokens, .Model, 6)
     let segs_huge = build_share_segments(r_huge.r7, pal_huge, .Tokens)
     assert segs_huge.len() == 7
