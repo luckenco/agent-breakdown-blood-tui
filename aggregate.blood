@@ -1,0 +1,594 @@
+namespace agent_breakdown_blood_tui
+
+pub struct RangeDay {
+    pub day_num: i64
+    pub sessions: u64 = 0
+    pub messages: u64 = 0
+    pub tokens: u64 = 0
+    pub total_cost: f64 = 0.0
+    pub cost_by_key: Map<str, f64> = Map.new()
+    pub sessions_by_key: Map<str, u64> = Map.new()
+    pub messages_by_key: Map<str, u64> = Map.new()
+    pub tokens_by_key: Map<str, u64> = Map.new()
+}
+
+pub struct RangeData {
+    pub num_days: i64
+    pub start_day_num: i64
+    pub days: Vec<RangeDay>
+    pub sessions: u64 = 0
+    pub total_messages: u64 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost: f64 = 0.0
+    pub group_cost: Map<str, f64> = Map.new()
+    pub group_sessions: Map<str, u64> = Map.new()
+    pub group_messages: Map<str, u64> = Map.new()
+    pub group_tokens: Map<str, u64> = Map.new()
+}
+
+pub struct AllRanges {
+    pub r7: RangeData
+    pub r30: RangeData
+    pub r90: RangeData
+    pub r365: RangeData
+}
+
+pub fn AllRanges.get(r: AllRanges, range_idx: u64) -> view RangeData {
+    if range_idx == 0 { return r.r7 }
+    if range_idx == 1 { return r.r30 }
+    if range_idx == 2 { return r.r90 }
+    r.r365
+}
+
+pub struct Palette {
+    pub key_colors: Map<str, Rgb>
+    pub other_color: Rgb
+    pub ordered_keys: Vec<str>
+}
+
+@derive(Copy)
+pub struct GraphMetric {
+    pub kind: Metric
+    pub max_val: f64
+    pub denom: f64
+}
+
+pub struct KeyValueF64 {
+    pub key: str
+    pub value: f64
+}
+
+priv fn build_empty_range(num_days: i64, today_day_num: i64) -> RangeData {
+    let start_day_num = today_day_num - (num_days - 1)
+    let days: Vec<RangeDay> = Vec.with_capacity(num_days.to_u64())
+    for i in 0..num_days {
+        days.push(RangeDay { day_num: start_day_num + i })
+    }
+    RangeData {
+        num_days,
+        start_day_num,
+        days: move days,
+    }
+}
+
+priv fn add_u64_map(mut m: Map<str, u64>, key: str, delta: u64) {
+    if delta == 0 { return }
+    let idx = m.ensure(key.clone(), 0)
+    let vals = m.values_view_mut()
+    vals[idx] = sat_add_u64(vals[idx], delta)
+}
+
+priv fn add_f64_map(mut m: Map<str, f64>, key: str, delta: f64) {
+    if !std.f64.is_finite(delta) || !(delta > 0.0) { return }
+    let idx = m.ensure(key.clone(), 0.0)
+    let vals = m.values_view_mut()
+    vals[idx] = add_finite_cost(vals[idx], delta)
+}
+
+priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData, group_mode: GroupMode) {
+    let end_day_num = range.start_day_num + range.num_days - 1
+    if session.start_day_num >= range.start_day_num && session.start_day_num <= end_day_num {
+        let di = (session.start_day_num - range.start_day_num).to_u64()
+        range.sessions = sat_add_u64(range.sessions, 1)
+        range.days[di].sessions = sat_add_u64(range.days[di].sessions, 1)
+        match group_mode {
+            .Harness => {
+                add_u64_map(mut range.days[di].sessions_by_key, session.harness, 1)
+                add_u64_map(mut range.group_sessions, session.harness, 1)
+            }
+            .Model => {
+                for j in 0..session.models_used.len() {
+                    let mk = session.models_used[j]
+                    add_u64_map(mut range.days[di].sessions_by_key, mk, 1)
+                    add_u64_map(mut range.group_sessions, mk, 1)
+                }
+            }
+        }
+    }
+
+    for i in 0..session.days.len() {
+        let act = session.days[i].clone()
+        if act.day_num < range.start_day_num || act.day_num > end_day_num { continue }
+        let di = (act.day_num - range.start_day_num).to_u64()
+        range.total_messages = sat_add_u64(range.total_messages, act.messages)
+        range.total_tokens = sat_add_u64(range.total_tokens, act.tokens)
+        range.total_cost = add_finite_cost(range.total_cost, act.total_cost)
+        range.days[di].messages = sat_add_u64(range.days[di].messages, act.messages)
+        range.days[di].tokens = sat_add_u64(range.days[di].tokens, act.tokens)
+        range.days[di].total_cost = add_finite_cost(range.days[di].total_cost, act.total_cost)
+
+        match group_mode {
+            .Harness => {
+                if act.messages > 0 {
+                    add_u64_map(mut range.days[di].messages_by_key, session.harness, act.messages)
+                    add_u64_map(mut range.group_messages, session.harness, act.messages)
+                }
+                if act.tokens > 0 {
+                    add_u64_map(mut range.days[di].tokens_by_key, session.harness, act.tokens)
+                    add_u64_map(mut range.group_tokens, session.harness, act.tokens)
+                }
+                if act.total_cost > 0.0 {
+                    add_f64_map(mut range.days[di].cost_by_key, session.harness, act.total_cost)
+                    add_f64_map(mut range.group_cost, session.harness, act.total_cost)
+                }
+            }
+            .Model => {
+                for j in 0..act.by_model.len() {
+                    let bm = act.by_model[j].clone()
+                    if bm.messages > 0 {
+                        add_u64_map(mut range.days[di].messages_by_key, bm.model, bm.messages)
+                        add_u64_map(mut range.group_messages, bm.model, bm.messages)
+                    }
+                    if bm.tokens > 0 {
+                        add_u64_map(mut range.days[di].tokens_by_key, bm.model, bm.tokens)
+                        add_u64_map(mut range.group_tokens, bm.model, bm.tokens)
+                    }
+                    if bm.cost > 0.0 {
+                        add_f64_map(mut range.days[di].cost_by_key, bm.model, bm.cost)
+                        add_f64_map(mut range.group_cost, bm.model, bm.cost)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn harness_allowed(filter: str, harness: str) -> bool {
+    if filter == "all" { return true }
+    let parts = filter.split(",")
+    for i in 0..parts.len() {
+        if parts[i] == harness { return true }
+    }
+    false
+}
+
+pub fn build_all_ranges(
+    sessions: [SessionData],
+    today_day_num: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> AllRanges {
+    let r7 = build_empty_range(7, today_day_num)
+    let r30 = build_empty_range(30, today_day_num)
+    let r90 = build_empty_range(90, today_day_num)
+    let r365 = build_empty_range(365, today_day_num)
+
+    for i in 0..sessions.len {
+        if !harness_allowed(harness_filter, sessions[i].harness) { continue }
+        accumulate_session_into_range(mut r7, sessions[i], group_mode)
+        accumulate_session_into_range(mut r30, sessions[i], group_mode)
+        accumulate_session_into_range(mut r90, sessions[i], group_mode)
+        accumulate_session_into_range(mut r365, sessions[i], group_mode)
+    }
+
+    AllRanges { r7, r30, r90, r365 }
+}
+
+pub fn day_metric_value(day: RangeDay, kind: Metric) -> f64 {
+    match kind {
+        .Cost => day.total_cost
+        .Tokens => day.tokens.to_f64()
+        .Messages => day.messages.to_f64()
+        .Sessions => day.sessions.to_f64()
+    }
+}
+
+pub fn graph_metric_for_range(range: RangeData, requested: Metric) -> GraphMetric {
+    let mode = requested
+    if mode is .Cost {
+        let mx: f64 = 0.0
+        for i in 0..range.days.len() {
+            if range.days[i].total_cost > mx { mx = range.days[i].total_cost }
+        }
+        if mx > 0.0 {
+            return GraphMetric { kind: .Cost, max_val: mx, denom: std.f64.log1p(mx) }
+        }
+        mode = .Tokens
+    }
+    if mode is .Tokens {
+        let mx: f64 = 0.0
+        for i in 0..range.days.len() {
+            let v = range.days[i].tokens.to_f64()
+            if v > mx { mx = v }
+        }
+        if mx > 0.0 {
+            return GraphMetric { kind: .Tokens, max_val: mx, denom: std.f64.log1p(mx) }
+        }
+        mode = .Messages
+    }
+    if mode is .Messages {
+        let mx: f64 = 0.0
+        for i in 0..range.days.len() {
+            let v = range.days[i].messages.to_f64()
+            if v > mx { mx = v }
+        }
+        if mx > 0.0 {
+            return GraphMetric { kind: .Messages, max_val: mx, denom: std.f64.log1p(mx) }
+        }
+        mode = .Sessions
+    }
+    let mx: f64 = 0.0
+    for i in 0..range.days.len() {
+        let v = range.days[i].sessions.to_f64()
+        if v > mx { mx = v }
+    }
+    GraphMetric { kind: .Sessions, max_val: mx, denom: std.f64.log1p(mx) }
+}
+
+pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF64>, f64) {
+    let entries: Vec<KeyValueF64> = []
+    let total: f64 = match kind {
+        .Cost => {
+            let ks = range.group_cost.keys_view()
+            let vs = range.group_cost.values_view()
+            for i in 0..ks.len {
+                entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i] })
+            }
+            range.total_cost
+        }
+        .Tokens => {
+            let ks = range.group_tokens.keys_view()
+            let vs = range.group_tokens.values_view()
+            for i in 0..ks.len {
+                entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+            }
+            range.total_tokens.to_f64()
+        }
+        .Messages => {
+            let ks = range.group_messages.keys_view()
+            let vs = range.group_messages.values_view()
+            for i in 0..ks.len {
+                entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+            }
+            range.total_messages.to_f64()
+        }
+        .Sessions => {
+            let ks = range.group_sessions.keys_view()
+            let vs = range.group_sessions.values_view()
+            for i in 0..ks.len {
+                entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+            }
+            range.sessions.to_f64()
+        }
+    }
+    entries.sort_by { a, b =>
+        if b.value > a.value { Ordering.Greater }
+        else if b.value < a.value { Ordering.Less }
+        else { Ordering.Equal }
+    }
+    let group_sum: f64 = 0.0
+    for i in 0..entries.len() {
+        group_sum = add_finite_cost(group_sum, entries[i].value)
+    }
+    let eff_total = if group_sum > total { group_sum } else { total }
+    (move entries, eff_total)
+}
+
+pub fn choose_palette(range: RangeData, kind: Metric, group_mode: GroupMode, top_n: u64) -> Palette {
+    let (sorted, _) = group_entries_for_kind(range, kind)
+    let limit = if sorted.len() < top_n { sorted.len() } else { top_n }
+    let ordered_keys: Vec<str> = Vec.with_capacity(limit)
+    let key_colors: Map<str, Rgb> = Map.with_capacity(limit)
+    for i in 0..limit {
+        let k = sorted[i].key.clone()
+        ordered_keys.push(k.clone())
+        let c = if group_mode is .Harness {
+            harness_color(k) ?? PALETTE_COLORS[i % 6]
+        } else {
+            PALETTE_COLORS[i % 6]
+        }
+        key_colors.insert(k, c)
+    }
+    Palette {
+        key_colors: move key_colors,
+        other_color: OTHER_RGB,
+        ordered_keys: move ordered_keys,
+    }
+}
+
+pub fn day_mixed_color(day: RangeDay, palette: Palette, kind: Metric) -> Rgb {
+    let parts: Vec<WeightedColor> = []
+    let other_weight: f64 = 0.0
+
+    let use_cost = (kind is .Cost) && day.total_cost > 0.0
+    let use_tokens = (kind is .Tokens) && day.tokens > 0
+    let use_messages = ((kind is .Messages) && day.messages > 0) || ((kind is .Tokens) && !use_tokens && day.messages > 0)
+
+    if use_cost {
+        let ks = day.cost_by_key.keys_view()
+        let vs = day.cost_by_key.values_view()
+        for i in 0..ks.len {
+            match palette.key_colors.lookup_str(ks[i]) {
+                .Some(c) => parts.push(WeightedColor { color: c, weight: vs[i] })
+                .None => other_weight += vs[i]
+            }
+        }
+    } else if use_tokens {
+        let ks = day.tokens_by_key.keys_view()
+        let vs = day.tokens_by_key.values_view()
+        for i in 0..ks.len {
+            let w = vs[i].to_f64()
+            match palette.key_colors.lookup_str(ks[i]) {
+                .Some(c) => parts.push(WeightedColor { color: c, weight: w })
+                .None => other_weight += w
+            }
+        }
+    } else if use_messages {
+        let ks = day.messages_by_key.keys_view()
+        let vs = day.messages_by_key.values_view()
+        for i in 0..ks.len {
+            let w = vs[i].to_f64()
+            match palette.key_colors.lookup_str(ks[i]) {
+                .Some(c) => parts.push(WeightedColor { color: c, weight: w })
+                .None => other_weight += w
+            }
+        }
+    } else {
+        let ks = day.sessions_by_key.keys_view()
+        let vs = day.sessions_by_key.values_view()
+        for i in 0..ks.len {
+            let w = vs[i].to_f64()
+            match palette.key_colors.lookup_str(ks[i]) {
+                .Some(c) => parts.push(WeightedColor { color: c, weight: w })
+                .None => other_weight += w
+            }
+        }
+    }
+
+    if other_weight > 0.0 {
+        parts.push(WeightedColor { color: palette.other_color, weight: other_weight })
+    }
+    if parts.is_empty() {
+        // Active day with no model attribution (e.g. model-less dated session): render in other_color, not empty.
+        if day.sessions > 0 || day.messages > 0 || day.tokens > 0 || day.total_cost > 0.0 {
+            return palette.other_color
+        }
+        return EMPTY_CELL
+    }
+    weighted_mix(parts.view_of())
+}
+
+pub struct ShareSegment {
+    pub weight: f64
+    pub color: Rgb
+    pub label: str
+}
+
+/// Build ordered stacked share segments using the unified denominator `max(sum(group_values), total)`
+/// so unattributed remainder (e.g. model-less sessions) is represented accurately.
+pub fn build_share_segments(
+    range: RangeData,
+    palette: Palette,
+    kind: Metric,
+) -> Vec<ShareSegment> {
+    let (rows_all, denom) = group_entries_for_kind(range, kind)
+    let segs: Vec<ShareSegment> = []
+
+    let covered: f64 = 0.0
+    let group_sum: f64 = 0.0
+    for i in 0..rows_all.len() {
+        group_sum = add_finite_cost(group_sum, rows_all[i].value)
+    }
+
+    for i in 0..palette.ordered_keys.len() {
+        let k = palette.ordered_keys[i]
+        let val: f64 = 0.0
+        for j in 0..rows_all.len() {
+            if rows_all[j].key == k {
+                val = rows_all[j].value
+                break
+            }
+        }
+        if !(val > 0.0) { continue }
+        covered = add_finite_cost(covered, val)
+        segs.push(ShareSegment {
+            weight: val,
+            color: palette.key_colors.lookup_str(k) ?? OTHER_RGB,
+            label: sanitize_display_text(swatch_label(k, palette.ordered_keys.view_of())),
+        })
+    }
+
+    let extra_count: u64 = if rows_all.len() > palette.ordered_keys.len() {
+        rows_all.len() - palette.ordered_keys.len()
+    } else {
+        0
+    }
+    let other_attributed = if group_sum > covered { group_sum - covered } else { 0.0 }
+    let unattributed = if denom > group_sum { denom - group_sum } else { 0.0 }
+    let rest = add_finite_cost(other_attributed, unattributed)
+    if rest > 0.0 {
+        let lbl = if extra_count > 0 && unattributed > 0.0 {
+            "other (+${extra_count}, unattr)"
+        } else if extra_count > 0 {
+            "other (+${extra_count})"
+        } else {
+            "unattributed"
+        }
+        segs.push(ShareSegment {
+            weight: rest,
+            color: palette.other_color,
+            label: lbl,
+        })
+    }
+    segs
+}
+
+/// Hamilton largest-remainder integer allocation: allocates `total_cells` across positive finite
+/// `weights`, ensuring each positive segment gets at least `min_cells` (when space permits),
+/// excluding min-clamped and zero-weight entries from remainder awards, and summing to `total_cells`.
+pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> Vec<u64> {
+    let n = weights.len
+    if n == 0 || total_cells == 0 { return [] }
+    let sum: f64 = 0.0
+    let pos_count: u64 = 0
+    for i in 0..n {
+        if std.f64.is_finite(weights[i]) && weights[i] > 0.0 {
+            sum = add_finite_cost(sum, weights[i])
+            pos_count += 1
+        }
+    }
+    if !(sum > 0.0) || pos_count == 0 { return Vec.filled<u64>(n, 0) }
+
+    // Overflow-safe feasibility check against positive entries only.
+    let eff_min: u64 = if min_cells > 0 && pos_count <= total_cells / min_cells {
+        min_cells
+    } else if pos_count <= total_cells {
+        1
+    } else {
+        0
+    }
+    let out: Vec<u64> = Vec.filled<u64>(n, 0)
+    let fracs: Vec<f64> = Vec.filled<f64>(n, -1.0)
+    let clamped_min: Vec<bool> = Vec.filled<bool>(n, false)
+    let used: u64 = 0
+
+    for i in 0..n {
+        let w = if std.f64.is_finite(weights[i]) && weights[i] > 0.0 { weights[i] } else { 0.0 }
+        if !(w > 0.0) { continue }
+        let exact = (w / sum) * total_cells.to_f64()
+        let base = std.f64.floor(exact).to_u64()
+        if base < eff_min {
+            out[i] = eff_min
+            clamped_min[i] = true
+            fracs[i] = -1.0
+        } else {
+            out[i] = base
+            fracs[i] = exact - base.to_f64()
+        }
+        used += out[i]
+    }
+
+    // Trim if min_cells pushed used over total_cells (never trim below eff_min if avoidable).
+    while used > total_cells {
+        let best_i: Option<u64> = .None
+        let best_w: u64 = 0
+        for i in 0..n {
+            if out[i] > eff_min && out[i] > best_w {
+                best_w = out[i]
+                best_i = .Some(i)
+            }
+        }
+        if best_i is .Some(idx) {
+            out[idx] -= 1
+            used -= 1
+        } else {
+            let max_i: u64 = 0
+            for i in 1..n {
+                if out[i] > out[max_i] { max_i = i }
+            }
+            if out[max_i] == 0 { break }
+            out[max_i] -= 1
+            used -= 1
+        }
+    }
+
+    // Distribute remainder by largest fractional part among non-clamped positive entries.
+    while used < total_cells {
+        let best_i: Option<u64> = .None
+        let best_f: f64 = -1.0
+        for i in 0..n {
+            if !clamped_min[i] && fracs[i] > best_f {
+                best_f = fracs[i]
+                best_i = .Some(i)
+            }
+        }
+        if best_i is .Some(idx) {
+            out[idx] += 1
+            fracs[idx] = -1.0
+            used += 1
+        } else {
+            let max_i: u64 = 0
+            let max_w: f64 = -1.0
+            for i in 0..n {
+                let w = if std.f64.is_finite(weights[i]) && weights[i] > 0.0 { weights[i] } else { -1.0 }
+                if w > max_w {
+                    max_w = w
+                    max_i = i
+                }
+            }
+            out[max_i] += 1
+            used += 1
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct SparkBar {
+    pub value: f64
+    pub color: Rgb
+    pub selected: bool = false
+}
+
+/// Peak-preserving bucket downsampling when `bars.len > max_bars`, carrying `selected` if any
+/// day in the bucket is selected so the active cursor highlight is never lost.
+pub fn downsample_spark_bars(bars: [SparkBar], max_bars: u64) -> Vec<SparkBar> {
+    if bars.len <= max_bars || max_bars == 0 {
+        let out: Vec<SparkBar> = Vec.with_capacity(bars.len)
+        for i in 0..bars.len { out.push(bars[i]) }
+        return out
+    }
+    let out: Vec<SparkBar> = Vec.with_capacity(max_bars)
+    for b in 0..max_bars {
+        let lo = (b * bars.len) / max_bars
+        let hi_raw = ((b + 1) * bars.len) / max_bars
+        let hi = if hi_raw > lo { hi_raw } else { lo + 1 }
+        let peak = bars[lo]
+        let any_sel = bars[lo].selected
+        for j in (lo + 1)..hi {
+            if j < bars.len {
+                if bars[j].selected { any_sel = true }
+                if bars[j].value > peak.value {
+                    peak = bars[j]
+                }
+            }
+        }
+        peak.selected = any_sel
+        out.push(peak)
+    }
+    out
+}
+
+pub fn format_metric_value(val: f64, kind: Metric) -> str {
+    if !std.f64.is_finite(val) || !(val > 0.0) {
+        return if kind is .Cost { "$0.00" } else { "0" }
+    }
+    match kind {
+        .Cost => format_usd(val)
+        _ => format_count(std.f64.round(val).to_u64())
+    }
+}
+
+pub fn format_rate_per_day(total: f64, days: i64, is_cost: bool) -> str {
+    let d = if days > 0 { days.to_f64() } else { 1.0 }
+    let avg = total / d
+    if is_cost {
+        "${format_usd(avg)} / day"
+    } else if avg >= 10_000.0 {
+        "${format_count(std.f64.round(avg).to_u64())} / day"
+    } else if avg >= 10.0 {
+        "${format_fixed(avg, 1)} / day"
+    } else {
+        "${format_fixed(avg, 2)} / day"
+    }
+}

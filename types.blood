@@ -1,0 +1,422 @@
+namespace agent_breakdown_blood_tui
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub const CARD_BG: Rgb = Rgb { r: 20u8, g: 23u8, b: 29u8 }
+pub const CARD_BORDER: Rgb = Rgb { r: 42u8, g: 48u8, b: 60u8 }
+pub const EMPTY_CELL: Rgb = Rgb { r: 30u8, g: 36u8, b: 46u8 }
+pub const LABEL_RGB: Rgb = Rgb { r: 139u8, g: 148u8, b: 158u8 }
+pub const OTHER_RGB: Rgb = Rgb { r: 145u8, g: 152u8, b: 161u8 }
+
+pub const HARNESS_NAMES: [str; 6] = ["pi", "codex", "antigravity", "claude", "omp", "opencode"]
+pub const FILTER_MODES: [str; 7] = ["all", "pi", "codex", "antigravity", "claude", "omp", "opencode"]
+pub const RANGE_DAYS: [i64; 4] = [7, 30, 90, 365]
+pub const MAX_RANGE_DAYS: i64 = 365
+
+pub const PALETTE_COLORS: [Rgb; 6] = [
+    Rgb { r: 64u8, g: 196u8, b: 99u8 },
+    Rgb { r: 47u8, g: 129u8, b: 247u8 },
+    Rgb { r: 163u8, g: 113u8, b: 247u8 },
+    Rgb { r: 255u8, g: 159u8, b: 10u8 },
+    Rgb { r: 244u8, g: 67u8, b: 54u8 },
+    Rgb { r: 56u8, g: 189u8, b: 248u8 },
+]
+
+pub fn harness_color(name: str) -> Option<Rgb> {
+    if name == "pi" { return .Some(PALETTE_COLORS[0]) }
+    if name == "codex" { return .Some(PALETTE_COLORS[1]) }
+    if name == "antigravity" { return .Some(PALETTE_COLORS[2]) }
+    if name == "claude" { return .Some(PALETTE_COLORS[3]) }
+    if name == "omp" { return .Some(PALETTE_COLORS[4]) }
+    if name == "opencode" { return .Some(PALETTE_COLORS[5]) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    Tokens
+    Sessions
+    Messages
+    Cost
+}
+
+pub fn metric_from_idx(idx: u64) -> Metric {
+    if idx == 1 { return .Sessions }
+    if idx == 2 { return .Messages }
+    if idx == 3 { return .Cost }
+    .Tokens
+}
+
+pub fn metric_to_idx(m: Metric) -> u64 {
+    match m {
+        .Tokens => 0
+        .Sessions => 1
+        .Messages => 2
+        .Cost => 3
+    }
+}
+
+pub fn metric_label(m: Metric) -> str {
+    match m {
+        .Tokens => "tokens"
+        .Sessions => "sessions"
+        .Messages => "messages"
+        .Cost => "cost"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupMode {
+    Harness
+    Model
+}
+
+pub fn group_label(g: GroupMode) -> str {
+    match g {
+        .Harness => "harness"
+        .Model => "model"
+    }
+}
+
+/// Per-model metrics for a single day inside a session.
+@derive(std.Json)
+pub struct ModelDayStats {
+    pub model: str
+    pub messages: u64 = 0
+    pub tokens: u64 = 0
+    pub cost: f64 = 0.0
+}
+
+/// Activity on a single local calendar day (`day_num = std.time.days_from_civil(date)`).
+@derive(std.Json)
+pub struct DayActivity {
+    pub day_num: i64
+    pub messages: u64 = 0
+    pub tokens: u64 = 0
+    pub total_cost: f64 = 0.0
+    pub by_model: Vec<ModelDayStats> = []
+}
+
+/// Normalized session record produced by any of the 6 harness parsers.
+@derive(std.Json)
+pub struct SessionData {
+    pub harness: str
+    pub start_day_num: i64
+    pub models_used: Vec<str>
+    pub days: Vec<DayActivity>
+}
+
+/// Helper to add metrics into a mutable session's day/model buckets.
+pub fn session_add_model_used(mut models: Vec<str>, mk: str) {
+    for i in 0..models.len() {
+        if models[i] == mk { return }
+    }
+    models.push(mk.clone())
+}
+
+pub fn add_finite_cost(cur: f64, delta: f64) -> f64 {
+    if !std.f64.is_finite(delta) || !(delta > 0.0) { return cur }
+    let next = cur + delta
+    if std.f64.is_finite(next) { next } else { cur }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+@overflow(wrap)
+pub fn fnv1a_bytes(h: u64, data: [u8]) -> u64 {
+    let acc = h
+    for i in 0..data.len {
+        acc = (acc ^ data[i].to_u64()) * 1099511628211u64
+    }
+    acc
+}
+
+pub fn session_add_activity(
+    mut days: Vec<DayActivity>,
+    day_num: i64,
+    mk: str,
+    msg_delta: u64,
+    tok_delta: u64,
+    cost_delta: f64,
+) {
+    let slot_idx: Option<u64> = .None
+    for i in 0..days.len() {
+        if days[i].day_num == day_num {
+            slot_idx = .Some(i)
+            break
+        }
+    }
+    let idx: u64 = match slot_idx {
+        .Some(i) => i
+        .None => {
+            let n = days.len()
+            days.push(DayActivity { day_num })
+            n
+        }
+    }
+    if msg_delta > 0 { days[idx].messages = sat_add_u64(days[idx].messages, msg_delta) }
+    if tok_delta > 0 { days[idx].tokens = sat_add_u64(days[idx].tokens, tok_delta) }
+    days[idx].total_cost = add_finite_cost(days[idx].total_cost, cost_delta)
+    if msg_delta == 0 && tok_delta == 0 && !(std.f64.is_finite(cost_delta) && cost_delta > 0.0) { return }
+
+    for j in 0..days[idx].by_model.len() {
+        if days[idx].by_model[j].model == mk {
+            if msg_delta > 0 { days[idx].by_model[j].messages = sat_add_u64(days[idx].by_model[j].messages, msg_delta) }
+            if tok_delta > 0 { days[idx].by_model[j].tokens = sat_add_u64(days[idx].by_model[j].tokens, tok_delta) }
+            days[idx].by_model[j].cost = add_finite_cost(days[idx].by_model[j].cost, cost_delta)
+            return
+        }
+    }
+    days[idx].by_model.push(ModelDayStats {
+        model: mk.clone(),
+        messages: msg_delta,
+        tokens: tok_delta,
+        cost: if std.f64.is_finite(cost_delta) && cost_delta > 0.0 { cost_delta } else { 0.0 },
+    })
+}
+
+pub struct CliOptions {
+    pub range_idx: u64 = 1
+    pub mode_idx: u64 = 0
+    pub harness_filter: str = "all"
+    pub group_mode: GroupMode = .Harness
+    pub ascii_mode: bool = false
+    pub once: bool = false
+    pub sessions_dir: Option<str> = .None
+    pub no_cache: bool = false
+    pub show_help: bool = false
+}
+
+@derive(Copy)
+pub struct WeightedColor {
+    pub color: Rgb
+    pub weight: f64
+}
+
+pub fn clamp01(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    x
+}
+
+pub fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let r = std.f64.round(a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * t)
+    let g = std.f64.round(a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * t)
+    let bl = std.f64.round(a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * t)
+    Rgb {
+        r: clamp_u8(r),
+        g: clamp_u8(g),
+        b: clamp_u8(bl),
+    }
+}
+
+pub fn clamp_u8(v: f64) -> u8 {
+    if !(v > 0.0) { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    v.to_u64().to_u8()
+}
+
+pub fn weighted_mix(parts: [WeightedColor]) -> Rgb {
+    let total: f64 = 0.0
+    let r: f64 = 0.0
+    let g: f64 = 0.0
+    let b: f64 = 0.0
+    for i in 0..parts.len {
+        let w = parts[i].weight
+        if !std.f64.is_finite(w) || !(w > 0.0) { continue }
+        total += w
+        r += parts[i].color.r.to_f64() * w
+        g += parts[i].color.g.to_f64() * w
+        b += parts[i].color.b.to_f64() * w
+    }
+    if !(total > 0.0) { return EMPTY_CELL }
+    Rgb {
+        r: clamp_u8(std.f64.round(r / total)),
+        g: clamp_u8(std.f64.round(g / total)),
+        b: clamp_u8(std.f64.round(b / total)),
+    }
+}
+
+/// Format an f64 with fixed `decimals` (1..=4), matching JS `Number.prototype.toFixed`.
+pub fn format_fixed(val: f64, decimals: u64) -> str {
+    let neg = val < 0.0
+    let v = if neg { -val } else { val }
+    let mult: f64 = if decimals == 1 { 10.0 }
+        else if decimals == 2 { 100.0 }
+        else if decimals == 3 { 1000.0 }
+        else if decimals == 4 { 10000.0 }
+        else { 1.0 }
+    let scaled: u64 = std.f64.round(v * mult).to_u64()
+    let div: u64 = if decimals == 1 { 10 }
+        else if decimals == 2 { 100 }
+        else if decimals == 3 { 1000 }
+        else if decimals == 4 { 10000 }
+        else { 1 }
+    let whole = scaled / div
+    let frac = scaled % div
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg { out.push_byte('-') }
+    out.push_u64(whole)
+    if decimals > 0 {
+        out.push_byte('.')
+        if decimals == 4 && frac < 1000 { out.push_byte('0') }
+        if decimals >= 3 && frac < 100 { out.push_byte('0') }
+        if decimals >= 2 && frac < 10 { out.push_byte('0') }
+        out.push_u64(frac)
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn format_u64_commas(n: u64) -> str {
+    let raw = std.text.show(n)
+    let len = raw.len()
+    if len <= 3 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    let first = len % 3
+    let rem = if first == 0 { 3 } else { first }
+    for i in 0..len {
+        if i > 0 && i == rem {
+            out.push_byte(',')
+            rem += 3
+        }
+        out.push_byte(raw.byte(i))
+    }
+    out.to_str() ?? raw
+}
+
+pub fn format_count(n: u64) -> str {
+    if n == 0 { return "0" }
+    let f = n.to_f64()
+    if f >= 1_000_000_000.0 { return "${format_fixed(f / 1_000_000_000.0, 1)}B" }
+    if f >= 1_000_000.0 { return "${format_fixed(f / 1_000_000.0, 1)}M" }
+    if f >= 10_000.0 { return "${format_fixed(f / 1_000.0, 1)}K" }
+    format_u64_commas(n)
+}
+
+pub fn format_usd(cost: f64) -> str {
+    if !std.f64.is_finite(cost) || !(cost > 0.0) { return "$0.00" }
+    let digits = if cost >= 1.0 { format_fixed(cost, 2) }
+        else if cost >= 0.1 { format_fixed(cost, 3) }
+        else { format_fixed(cost, 4) }
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 1)
+    out.push_byte('$')
+    out.push_str(digits)
+    out.to_str() ?? "$0.00"
+}
+
+pub fn pad_right(s: str, n: u64) -> str {
+    if s.len() >= n { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_str(s)
+    for _ in s.len()..n { out.push_byte(' ') }
+    out.to_str() ?? s.clone()
+}
+
+pub fn pad_left(s: str, n: u64) -> str {
+    if s.len() >= n { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in s.len()..n { out.push_byte(' ') }
+    out.push_str(s)
+    out.to_str() ?? s.clone()
+}
+
+pub fn repeat_ascii(ch: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { out.push_byte(ch) }
+    out.to_str() ?? ""
+}
+
+pub fn model_key_from_parts(provider: Option<str>, model: Option<str>) -> Option<str> {
+    let p = match provider { .Some(s) => s.trim(), .None => "" }
+    let m = match model { .Some(s) => s.trim(), .None => "" }
+    if p.is_empty() && m.is_empty() { return .None }
+    if p.is_empty() { return .Some(m) }
+    if m.is_empty() { return .Some(p) }
+    let prefix = "${p}/"
+    if m.starts_with(prefix) { return .Some(m) }
+    .Some("${p}/${m}")
+}
+
+pub fn short_key_name(k: str) -> str {
+    let idx = k.find("/") catch { std.NotFound => return k.clone() }
+    k[idx + 1..k.len()].clone()
+}
+
+pub fn swatch_label(k: str, all_ordered: [str]) -> str {
+    let short = short_key_name(k)
+    let matches: u64 = 0
+    for i in 0..all_ordered.len {
+        if short_key_name(all_ordered[i]) == short {
+            matches += 1
+        }
+    }
+    if matches > 1 { k.clone() } else { short }
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Sanitize untrusted display text for both terminal (ANSI) and GPU (CoreText) rendering:
+/// replaces C0/DEL, C1 controls (U+0080..=U+009F), U+061C, U+200E/U+200F, U+2028/U+2029,
+/// Bidi controls (U+202A..=U+202E, U+2066..=U+2069) with spaces.
+pub fn sanitize_display_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x20u8 || b0 == 0x7fu8 {
+            out.push_byte(' ')
+            i += 1
+        } else if b0 == 0xc2u8 && i + 1 < n && s.byte(i + 1) >= 0x80u8 && s.byte(i + 1) <= 0x9fu8 {
+            // C1 controls U+0080..=U+009F
+            out.push_byte(' ')
+            i += 2
+        } else if b0 == 0xd8u8 && i + 1 < n && s.byte(i + 1) == 0x9cu8 {
+            // Arabic Letter Mark U+061C
+            out.push_byte(' ')
+            i += 2
+        } else if b0 == 0xe2u8 && i + 2 < n && s.byte(i + 1) == 0x80u8 {
+            let b2 = s.byte(i + 2)
+            // U+200E/F (0x8E..0x8F), U+2028..=U+202E (0xA8..0xAE)
+            if b2 == 0x8eu8 || b2 == 0x8fu8 || (b2 >= 0xa8u8 && b2 <= 0xaeu8) {
+                out.push_byte(' ')
+                i += 3
+            } else {
+                out.push_byte(b0)
+                i += 1
+            }
+        } else if b0 == 0xe2u8 && i + 2 < n && s.byte(i + 1) == 0x81u8 {
+            let b2 = s.byte(i + 2)
+            // Bidi isolates U+2066..=U+2069 (0xA6..0xA9)
+            if b2 >= 0xa6u8 && b2 <= 0xa9u8 {
+                out.push_byte(' ')
+                i += 3
+            } else {
+                out.push_byte(b0)
+                i += 1
+            }
+        } else {
+            out.push_byte(b0)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}

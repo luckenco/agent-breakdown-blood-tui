@@ -1,0 +1,548 @@
+namespace agent_breakdown_blood_tui
+
+test "pricing fallback, suffix stripping, and tiered rates match spec" {
+    let cat = build_fallback_pricing()
+    // Direct lookup
+    let r1 = cat.lookup("gpt-6.2-astra")
+    assert r1 is .Some(_)
+    // Provider prefix + effort suffix + date suffix + tilde
+    assert cat.lookup("~antigravity/gemini-4-neon-high") is .Some(_)
+    assert cat.lookup("anthropic/claude-haiku-4-5-20251001") is .Some(_)
+    assert cat.lookup("openai/gpt-5.4-tiered-xhigh") is .Some(_)
+    assert cat.lookup("openai/gpt-5-latest") is .Some(_)
+    assert cat.lookup("unknown/nonexistent-model") is .None
+
+    // Tiered pricing: gpt-6.2-astra base ($8 in, $40 out, $0.4 cr, $10 cw) vs >272k ($16/$60/$0.8/$20)
+    let base_cost = estimate_api_cost(cat, "gpt-6.2-astra", 100_000.0, 100_000.0, 0.0, 10_000.0, true)
+    // (100k*8 + 100k*0.4 + 10k*40) / 1M = 0.8 + 0.04 + 0.4 = 1.24
+    assert std.f64.abs(base_cost - 1.24) < 1e-9
+
+    let tiered_cost = estimate_api_cost(cat, "gpt-6.2-astra", 200_000.0, 100_000.0, 0.0, 10_000.0, true)
+    // prompt = 300k > 272k -> (200k*16 + 100k*0.8 + 10k*60) / 1M = 3.2 + 0.08 + 0.6 = 3.88
+    assert std.f64.abs(tiered_cost - 3.88) < 1e-9
+
+    // allow_tiers = false (used by Codex) stays on base tier
+    let untiered_cost = estimate_api_cost(cat, "gpt-6.2-astra", 200_000.0, 100_000.0, 0.0, 10_000.0, false)
+    // (200k*8 + 100k*0.4 + 10k*40) / 1M = 1.6 + 0.04 + 0.4 = 2.04
+    assert std.f64.abs(untiered_cost - 2.04) < 1e-9
+}
+
+test "time utilities handle RFC3339, Pi filenames, local timezone offset, and monday index" {
+    let tz_berlin = time.TimeZone.fixed(3600, "CET")
+    // 2026-12-22T23:30:00Z is 2026-12-23 00:30 CET
+    let ms = parse_iso_to_ms("2026-12-22T23:30:00Z") ?? 0
+    assert ms > 0
+    let d_utc = ms_to_local_day_num(time.TimeZone.utc(), ms)
+    let d_cet = ms_to_local_day_num(tz_berlin, ms)
+    assert d_cet == d_utc + 1
+    assert day_num_to_key(d_utc) == "2026-12-22"
+    assert day_num_to_key(d_cet) == "2026-12-23"
+
+    // Pi filename timestamp
+    let fms = parse_pi_filename_ms("2026-10-13T13-12-59-806Z_01a13565.jsonl")
+    assert fms is .Some(_)
+    assert parse_pi_filename_ms("not-a-timestamp.jsonl") is .None
+
+    // Canonical stem strips .jsonl and .jsonl.zst
+    assert canonical_session_stem("/a/b/foo.jsonl") == "foo"
+    assert canonical_session_stem("/a/b/foo.jsonl.zst") == "foo"
+
+    // 2026-12-21 is Monday (0), 2026-12-27 is Sunday (6)
+    let mon = std.time.parse_date("2026-12-21")?
+    let sun = std.time.parse_date("2026-12-27")?
+    assert monday_index(mon) == 0
+    assert monday_index(sun) == 6
+}
+
+test "formatting helpers match JS formatCount and formatUsd" {
+    assert format_count(0) == "0"
+    assert format_count(42) == "42"
+    assert format_count(1_299) == "1,299"
+    assert format_count(9_999) == "9,999"
+    assert format_count(10_000) == "10.0K"
+    assert format_count(85_500) == "85.5K"
+    assert format_count(679_700_000) == "679.7M"
+    assert format_count(5_500_000_000) == "5.5B"
+
+    assert format_usd(0.0) == "$0.00"
+    assert format_usd(0.0324) == "$0.0324"
+    assert format_usd(0.267) == "$0.267"
+    assert format_usd(3568.32) == "$3568.32"
+}
+
+test "Pi parser handles model_change, subagent residuals, and cross-file entry dedup" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let line1 = "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}"
+    let line2 = "{\"type\":\"model_change\",\"provider\":\"openai\",\"modelId\":\"gpt-6.2-sol\"}"
+    let line3 = "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":1000,\"output\":500,\"cost\":{\"total\":0.25}}}}"
+    let line4 = "{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"subagent\",\"usage\":{\"totalTokens\":500,\"cost\":0.10},\"details\":{\"results\":[{\"provider\":\"openai\",\"model\":\"gpt-6-luna\",\"usage\":{\"totalTokens\":300,\"cost\":0.06},\"messages\":[{\"timestamp\":\"2026-12-20T10:02:00Z\",\"usage\":{\"totalTokens\":100,\"cost\":0.02}}]}]}}}"
+    let doc1 = "${line1}\n${line2}\n${line3}\n${line4}\n"
+    // Forked file repeats m1 (should be deduped across files!) and adds m3
+    let line5 = "{\"type\":\"message\",\"id\":\"m3\",\"timestamp\":\"2026-12-20T10:03:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":2000,\"output\":0,\"cost\":0.50}}}"
+    let doc2 = "${line1}\n${line2}\n${line3}\n${line5}\n"
+
+    let f1 = parse_pi_bytes_events("pi", "s1.jsonl", doc1, tz, cat)
+    let f2 = parse_pi_bytes_events("pi", "s2.jsonl", doc2, tz, cat)
+    let sessions = merge_pi_parsed_files([f1, f2])
+    assert sessions.len() == 2
+
+    // Session 1: m1 (1 msg, 1500 tok, $0.25) + m2 shell (1 msg) + child msg (1 msg, 100 tok, $0.02)
+    //            + child residual (200 tok, $0.04) + agg residual (200 tok, $0.04) = 3 msgs, 2000 tok, $0.35
+    assert sessions[0].days.len() == 1
+    assert sessions[0].days[0].messages == 3
+    assert sessions[0].days[0].tokens == 2000
+    assert std.f64.abs(sessions[0].days[0].total_cost - 0.35) < 1e-9
+
+    // Session 2: m1 deduped! Only m3 counted (1 msg, 2000 tok, $0.50)
+    assert sessions[1].days.len() == 1
+    assert sessions[1].days[0].messages == 1
+    assert sessions[1].days[0].tokens == 2000
+    assert std.f64.abs(sessions[1].days[0].total_cost - 0.50) < 1e-9
+}
+
+test "Antigravity parser computes uncached + cache_read + output tokens and fallback model" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = """
+        {"type":"USER_INPUT","created_at":"2026-12-21T08:00:00Z"}
+        {"type":"PLANNER_RESPONSE","created_at":"2026-12-21T08:01:00Z","model":"gemini-4-neon-high","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":10000}
+        """
+    let s_opt = parse_antigravity_bytes(doc, tz, cat)
+    assert s_opt is .Some(_)
+    let .Some(s) = s_opt else { return }
+    assert s.harness == "antigravity"
+    assert s.days.len() == 1
+    assert s.days[0].messages == 2
+    assert s.days[0].tokens == 310_000
+    // gemini-4-neon: $3 in, $0.15 cr, $15 out -> 0.3 + 0.03 + 0.15 = 0.48
+    assert std.f64.abs(s.days[0].total_cost - 0.48) < 1e-9
+}
+
+test "Claude parser filters synthetic/meta entries and deduplicates assistant msg IDs across files" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc1 = """
+        {"type":"user","isMeta":true,"uuid":"u-meta","timestamp":"2026-12-21T10:00:00Z","message":{"role":"user","content":"ignored"}}
+        {"type":"user","uuid":"u1","timestamp":"2026-12-21T10:01:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}
+        {"type":"assistant","timestamp":"2026-12-21T10:02:00Z","message":{"id":"a1","model":"<synthetic>","usage":{"input_tokens":999,"output_tokens":999}}}
+        {"type":"assistant","timestamp":"2026-12-21T10:02:01Z","message":{"id":"a2","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":100}}}
+        {"type":"assistant","timestamp":"2026-12-21T10:02:02Z","message":{"id":"a2","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":500}}}
+        """
+    let doc2 = """
+        {"type":"assistant","timestamp":"2026-12-21T10:03:00Z","message":{"id":"a2","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":500}}}
+        {"type":"assistant","timestamp":"2026-12-21T10:04:00Z","message":{"id":"a3","model":"claude-opus-5-5","usage":{"input_tokens":2000,"output_tokens":500}}}
+        """
+    let pf1 = parse_claude_bytes("s1", doc1, tz, cat)
+    let pf2 = parse_claude_bytes("s2", doc2, tz, cat)
+    let sessions = merge_claude_parsed_files([pf1, pf2])
+    assert sessions.len() == 2
+    // s1: 1 user + 1 assistant (a2 last-wins: 1500 tokens)
+    assert sessions[0].days[0].messages == 2
+    assert sessions[0].days[0].tokens == 1500
+    // s2: a2 deduped across files! Only a3 counted (1 msg, 2500 tokens)
+    assert sessions[1].days[0].messages == 1
+    assert sessions[1].days[0].tokens == 2500
+}
+
+test "Codex rollout scanner handles both plain and zstd-compressed streams" {
+    let line = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":50000,\"input_tokens\":45000,\"cached_input_tokens\":40000,\"cache_write_input_tokens\":0,\"output_tokens\":5000}}}}"
+    let doc = "{\"type\":\"noise\"}\n${line}\n"
+    let sp_opt = scan_codex_rollout_bytes(doc)
+    assert sp_opt is .Some(_)
+    let .Some(sp) = sp_opt else { return }
+    assert sp.total_tokens == 50000
+    assert sp.uncached == 5000
+    assert sp.cached == 40000
+    assert sp.output == 5000
+
+    // Round-trip through pure-Blood zstd compression + streaming decoder via MemFs
+    provide { std.sys.MemFs } {
+        let zpath = "/rollout.jsonl.zst"
+        let doc_bytes: [u8] = doc
+        let compressed = std.compress.zstd.compress(doc_bytes)
+        std.sys.Fs.write(zpath, compressed)?
+        let (ok, sp2_opt) = scan_codex_rollout_split(zpath)
+        assert ok
+        assert sp2_opt is .Some(_)
+        let .Some(sp2) = sp2_opt else { return }
+        assert sp2.total_tokens == 50000
+        assert sp2.uncached == 5000
+        assert sp2.cached == 40000
+        assert sp2.output == 5000
+
+        // Corrupt zstd returns ok=false so callers never cache failed reads
+        let bad_path = "/bad.jsonl.zst"
+        let junk: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write(bad_path, junk)?
+        let (bad_ok, bad_sp) = scan_codex_rollout_split(bad_path)
+        assert !bad_ok && bad_sp is .None
+    }
+
+    // Unicode-escaped JSON key bypasses byte prefilter and still parses
+    let esc_line = "{\"payload\":{\"info\":{\"total_\\u0074oken_usage\":{\"total_tokens\":12000,\"input_tokens\":10000,\"cached_input_tokens\":8000,\"output_tokens\":2000}}}}\n"
+    let sp_esc = scan_codex_rollout_bytes(esc_line)
+    assert sp_esc is .Some(_)
+    let .Some(se) = sp_esc else { return }
+    assert se.total_tokens == 12000 && se.uncached == 2000 && se.cached == 8000 && se.output == 2000
+}
+
+test "Pi undated file still registers entry identities and pricing fingerprint changes on rate edit" {
+    let tz = time.TimeZone.utc()
+    let cat1 = build_fallback_pricing()
+    let fp1 = pricing_catalog_fingerprint(cat1)
+    let cat2 = build_fallback_pricing()
+    cat2.rates.insert("custom-test-model", PriceRate { input: 1.0, output: 2.0, cache_read: 0.1, cache_write: 0.2 })
+    let fp2 = pricing_catalog_fingerprint(cat2)
+    assert fp1 != fp2
+
+    // Undated file registers m1; subsequent dated file must dedup m1
+    let undated = "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":500}}}\n"
+    let dated = "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":500}}}\n{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":300}}}\n"
+    let pf1 = parse_pi_bytes_events("pi", "undated.jsonl", undated, tz, cat1)
+    let pf2 = parse_pi_bytes_events("pi", "dated.jsonl", dated, tz, cat1)
+    let sessions = merge_pi_parsed_files([pf1, pf2])
+    assert sessions.len() == 1
+    assert sessions[0].days.len() == 1
+    assert sessions[0].days[0].messages == 1
+    assert sessions[0].days[0].tokens == 300
+}
+
+test "malformed JSON lines and trailing garbage are rejected completely without partial records" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+
+    // Truncated object, syntax error after valid fields, and trailing garbage
+    assert parse_strict_json_object("{") is .None
+    assert parse_strict_json_object("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\"") is .None
+    assert parse_strict_json_object("{\"type\":\"USER_INPUT\"} trailing") is .None
+
+    // Antigravity: malformed lines contribute 0 turns, only the valid line counts
+    let agy_lines: Vec<str> = [
+        "{",
+        "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\",\"input_tokens\":9999",
+        "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\",\"input_tokens\":500} junk",
+        "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-21T08:01:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":100,\"output_tokens\":50}",
+    ]
+    let agy_joined = std.text.join(agy_lines, "\n")
+    let agy_s = parse_antigravity_bytes(agy_joined, tz, cat)
+    assert agy_s is .Some(_)
+    let .Some(s) = agy_s else { return }
+    assert s.days.len() == 1
+    assert s.days[0].messages == 1
+    assert s.days[0].tokens == 150
+
+    // Codex: string total_tokens rejected; malformed line rejected
+    let codex_bad = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":\"50000\",\"input_tokens\":50000}}}}\n{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":99999\n"
+    assert scan_codex_rollout_bytes(codex_bad) is .None
+}
+
+test "unicode-escaped JSON keys, offsetless local timestamps, and IEEE-754 pricing precision work" {
+    let tz_cet = time.TimeZone.fixed(3600, "CET")
+    let cat = build_fallback_pricing()
+
+    // Offsetless ISO datetime interpreted in local tz (00:30 CET -> 23:30 UTC previous day -> local day 2026-12-23)
+    let ms_local = parse_iso_to_ms_in_tz("2026-12-23T00:30:00", tz_cet) ?? 0
+    let ms_utc_equiv = parse_iso_to_ms("2026-12-22T23:30:00Z") ?? 0
+    assert ms_local == ms_utc_equiv
+    assert day_num_to_key(ms_to_local_day_num(tz_cet, ms_local)) == "2026-12-23"
+
+    // Unicode-escaped inner keys (\u006dodel, \u0075sage, \u0069nput_tokens)
+    let agy_esc = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-21T08:01:00Z\",\"\\u006dodel\":\"gemini-4-neon\",\"\\u0069nput_tokens\":1000,\"output_tokens\":200}\n"
+    let agy_opt = parse_antigravity_bytes(agy_esc, time.TimeZone.utc(), cat)
+    assert agy_opt is .Some(_)
+    let .Some(asess) = agy_opt else { return }
+    assert asess.days[0].tokens == 1200
+    assert asess.models_used.len() == 1 && asess.models_used[0] == "antigravity/gemini-4-neon"
+
+    // High-precision pricing fingerprint distinguishes 0.00001 vs 0.00002
+    let c1 = build_fallback_pricing()
+    c1.rates.insert("tiny-rate", PriceRate { input: 0.00001, output: 0.00001, cache_read: 0.0, cache_write: 0.0 })
+    let c2 = build_fallback_pricing()
+    c2.rates.insert("tiny-rate", PriceRate { input: 0.00002, output: 0.00001, cache_read: 0.0, cache_write: 0.0 })
+    assert pricing_catalog_fingerprint(c1) != pricing_catalog_fingerprint(c2)
+}
+
+test "warm cache replays valid sessions, rejects partial cache JSON, and evicts failed reparses" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let tz = time.TimeZone.utc()
+        let cat = build_fallback_pricing()
+        let home = "/home/u"
+        let conv_dir = "/home/u/.gemini/antigravity-cli/brain/conv-1"
+        std.sys.Fs.make_dir_all(conv_dir)?
+        let fpath = "${conv_dir}/transcript_full.jsonl.zst"
+        let valid_doc = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-21T08:01:00Z\",\"model\":\"gemini-4-neon\",\"input_tokens\":500,\"output_tokens\":100}\n"
+        let doc_bytes: [u8] = valid_doc
+        let compressed = std.compress.zstd.compress(doc_bytes)
+        std.sys.Fs.write(fpath, compressed)?
+
+        let cache = empty_cache_index("utc", "fp1")
+        // Cold load caches valid session
+        let s1 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        assert s1.len() == 1 && s1[0].days[0].tokens == 600
+        assert cache.session_files.contains_str(fpath)
+        cache.dirty = false
+
+        // Warm load hits cache without marking dirty
+        let s2 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        assert s2.len() == 1 && s2[0].days[0].tokens == 600
+        assert !cache.dirty
+
+        // Overwrite with corrupt zstd (different size -> cache miss + failed reparse)
+        let bad_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write(fpath, bad_bytes)?
+        let s3 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        assert s3.is_empty()
+        assert !cache.session_files.contains_str(fpath)
+        assert cache.dirty
+
+        // Truncated/headerless cache JSON is rejected cleanly
+        let cpath = "/cache/bad.json"
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.write_text(cpath, "{\"version\":${CACHE_VERSION}}")?
+        let loaded_bad = load_cache_index(cpath, "utc", "fp1")
+        assert loaded_bad.session_files.is_empty()
+    }
+}
+
+test "Pi subagent skips non-object elements in child messages and usageEntries" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n{\"type\":\"message\",\"id\":\"s1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"subagent\",\"details\":{\"results\":[{\"provider\":\"openai\",\"model\":\"gpt-6-luna\",\"messages\":[123,null,\"str\",{\"timestamp\":\"2026-12-20T10:01:00Z\",\"usage\":{\"totalTokens\":250}}],\"usageEntries\":[false,{\"timestamp\":\"2026-12-20T10:01:00Z\",\"usage\":{\"totalTokens\":50}}]}]}}}\n"
+    let s_opt = parse_pi_bytes("pi", "sub.jsonl", doc, tz, cat)
+    assert s_opt is .Some(_)
+    let .Some(s) = s_opt else { return }
+    assert s.days.len() == 1
+    // 1 shell message + 1 valid child message (non-object elements ignored)
+    assert s.days[0].messages == 2
+    assert s.days[0].tokens == 300
+}
+
+test "Hamilton largest-remainder share bar preserves tiny segments and sums exactly" {
+    let w = allocate_bar_widths([99.8, 0.1, 0.1], 1000, 4)
+    assert w.len() == 3
+    assert w[0] + w[1] + w[2] == 1000
+    assert w[1] >= 4 && w[2] >= 4
+
+    // Trimming after min_px clamp keeps symmetric shares balanced ([48, 48, 4])
+    let w2 = allocate_bar_widths([2403.0, 2398.0, 19.0], 100, 4)
+    assert w2.len() == 3
+    assert w2[0] + w2[1] + w2[2] == 100
+    assert w2[0] == 48 && w2[1] == 48 && w2[2] == 4
+
+    // Min-clamped tiny entry (0.9% -> clamped from 0 to 1) must NOT steal the +1 remainder from larger entries!
+    let w_rem = allocate_bar_widths([49.55, 49.55, 0.90], 100, 1)
+    assert w_rem.len() == 3
+    assert w_rem[0] + w_rem[1] + w_rem[2] == 100
+    assert w_rem[2] == 1 && (w_rem[0] == 50 || w_rem[1] == 50)
+
+    // Zero-weight entries get 0 width and don't reduce feasibility of positive entries
+    let w3 = allocate_bar_widths([0.0, 50.0, 0.0, 50.0], 10, 4)
+    assert w3.len() == 4 && w3[0] == 0 && w3[1] == 5 && w3[2] == 0 && w3[3] == 5
+
+    assert allocate_bar_widths([], 100, 4).is_empty()
+}
+
+test "UI text sanitization strips C0, C1, Bidi, and U+2028/U+2029 controls" {
+    let dirty = "abc\x1b[31m\n\u{0085}\u{061c}\u{200e}\u{2028}def\u{2029}\u{202e}\u{2066}ghi"
+    let clean = sanitize_display_text(dirty)
+    assert !clean.contains("\x1b") && !clean.contains("\n")
+    assert !clean.contains("\u{0085}") && !clean.contains("\u{061c}") && !clean.contains("\u{200e}")
+    assert !clean.contains("\u{2028}") && !clean.contains("\u{2029}")
+    assert !clean.contains("\u{202e}") && !clean.contains("\u{2066}")
+    assert clean.contains("abc") && clean.contains("def") && clean.contains("ghi")
+}
+
+test "multi-model session shares normalize consistently and model-less dated sessions stay visible" {
+    let today: i64 = 20445
+    // Multi-model session: 1 unique session touching 2 models -> sum(group_sessions) == 2 -> 50% / 50%
+    let multi = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/m1", "openai/m2"],
+        days: [],
+    }
+    let r_multi = build_all_ranges([multi], today, "all", .Model)
+    assert r_multi.r7.sessions == 1
+    let (entries, denom) = group_entries_for_kind(r_multi.r7, .Sessions)
+    assert entries.len() == 2
+    assert denom == 2.0
+    let cli_multi = render_cli_once_ascii(r_multi, 0, 1, "all", .Model, 96)
+    assert cli_multi.contains("50%") && !cli_multi.contains("100%")
+
+    // Model-less dated session: active day renders in OTHER_RGB (not EMPTY_CELL), CLI shows unattributed count
+    let modelless = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: [],
+        days: [],
+    }
+    let r_ml = build_all_ranges([modelless], today, "all", .Model)
+    let pal = choose_palette(r_ml.r7, .Sessions, .Model, 6)
+    let day_col = day_mixed_color(r_ml.r7.days[6], pal, .Sessions)
+    assert day_col == OTHER_RGB && day_col != EMPTY_CELL
+    let cli_ml = render_cli_once_ascii(r_ml, 0, 1, "all", .Model, 96)
+    assert cli_ml.contains("sessions recorded, no model attribution")
+    assert cli_ml.contains("unattributed")
+
+    // Mixed attributed + model-less sessions (1 attributed + 9 unattributed):
+    // table share is 10% AND stacked share bar includes the 9-session unattributed remainder (10% / 90%)!
+    let mixed: Vec<SessionData> = []
+    mixed.push(SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/gpt-5.5"],
+        days: [],
+    })
+    for _ in 0..9u64 {
+        mixed.push(SessionData {
+            harness: "pi",
+            start_day_num: today,
+            models_used: [],
+            days: [],
+        })
+    }
+    let r_mix = build_all_ranges(mixed.view_of(), today, "all", .Model)
+    assert r_mix.r7.sessions == 10
+    let (mix_entries, mix_denom) = group_entries_for_kind(r_mix.r7, .Sessions)
+    assert mix_entries.len() == 1 && mix_denom == 10.0
+    let mix_pal = choose_palette(r_mix.r7, .Sessions, .Model, 6)
+    let segs = build_share_segments(r_mix.r7, mix_pal, .Sessions)
+    assert segs.len() == 2
+    assert segs[0].weight == 1.0
+    assert segs[1].weight == 9.0 && segs[1].color == OTHER_RGB && segs[1].label == "unattributed"
+    let bar_px = allocate_bar_widths([segs[0].weight, segs[1].weight], 100, 4)
+    assert bar_px.len() == 2 && bar_px[0] == 10 && bar_px[1] == 90
+    let cli_mix = render_cli_once_ascii(r_mix, 0, 1, "all", .Model, 96)
+    assert cli_mix.contains("10%") && cli_mix.contains("unattributed")
+}
+
+
+test "Stage 1 pkg/tui TestApp smoke: draw, range/metric switch, drill-down, Esc back" {
+    let today: i64 = 20445
+    let s1 = SessionData {
+        harness: "antigravity",
+        start_day_num: today,
+        models_used: ["antigravity/gemini-4-neon-high"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 10,
+            tokens: 250_000,
+            total_cost: 1.50,
+            by_model: [ModelDayStats { model: "antigravity/gemini-4-neon-high", messages: 10, tokens: 250_000, cost: 1.50 }],
+        }],
+    }
+    let s2 = SessionData {
+        harness: "pi",
+        start_day_num: today - 2,
+        models_used: ["openai/gpt-6.2-astra"],
+        days: [DayActivity {
+            day_num: today - 2,
+            messages: 4,
+            tokens: 50_000,
+            total_cost: 0.40,
+            by_model: [ModelDayStats { model: "openai/gpt-6.2-astra", messages: 4, tokens: 50_000, cost: 0.40 }],
+        }],
+    }
+    let state = make_tui_state([s1, s2], today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(100u16, 28u16)
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    assert app.contains("Agent Breakdown")
+    assert app.contains("TOKENS")
+    assert app.contains("antigravity")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+
+    // Range switch & metric switch
+    let _ = tui_state_update(mut state, .SetRange { idx: 2 })
+    assert state.range_idx == 2
+    let _ = tui_state_update(mut state, .SetMetric { idx: 3 })
+    assert state.mode_idx == 3
+
+    // Drill-down on row 0 (antigravity -> model view) and Esc back
+    let _ = tui_state_update(mut state, .ActivateRow { idx: 0 })
+    assert state.harness_filter == "antigravity" && state.group_mode is .Model
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    assert app.contains("antigravity/gemini-4-neon-high")
+    let _ = tui_state_update(mut state, .DrillBack)
+    assert state.harness_filter == "all" && state.group_mode is .Harness
+}
+
+test "disk cache round-trips and invalidates on mtime, size, tz, or pricing signature changes" {
+    provide { std.sys.MemFs } {
+        let cpath = "/cache/blood-cache.json"
+        let idx = empty_cache_index("3600:10:", "100:200")
+        idx.session_files.insert("/tmp/a.jsonl", CachedSessionFile {
+            path: "/tmp/a.jsonl",
+            mtime_ns: 123456,
+            size: 789,
+            valid: true,
+            session: SessionData { harness: "antigravity", start_day_num: 20000, models_used: ["antigravity/m"], days: [] },
+        })
+        idx.dirty = true
+        save_cache_index(cpath, idx)
+
+        // Matching signature loads entry
+        let loaded = load_cache_index(cpath, "3600:10:", "100:200")
+        assert loaded.session_files.contains_str("/tmp/a.jsonl")
+        let entry = loaded.session_files.lookup_str("/tmp/a.jsonl")
+        assert entry is .Some(_)
+
+        // Changed timezone or pricing signature invalidates cache
+        let bad_tz = load_cache_index(cpath, "7200:10:", "100:200")
+        assert bad_tz.session_files.is_empty()
+        let bad_price = load_cache_index(cpath, "3600:10:", "999:200")
+        assert bad_price.session_files.is_empty()
+
+        // File key comparison detects size or mtime changes
+        let k1 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 100, size: 50 }]
+        let k2 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 100, size: 50 }]
+        let k3 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 101, size: 50 }]
+        let k4 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 100, size: 51 }]
+        assert file_keys_match(k1, k2)
+        assert !file_keys_match(k1, k3)
+        assert !file_keys_match(k1, k4)
+    }
+}
+
+test "CLI argument parsing and aggregation fallback match spec" {
+    let (e1, o1) = parse_cli_args(["90d", "--harness", "agy", "-m", "cost", "--once"])
+    assert e1 is .None
+    assert o1.range_idx == 2
+    assert o1.mode_idx == 3
+    assert o1.harness_filter == "antigravity"
+    assert o1.group_mode is .Model
+    assert o1.once
+
+    let (e2, o2) = parse_cli_args(["1y", "--harness", "all", "-g", "model", "--sessions-dir", "/tmp/s"])
+    assert e2 is .None
+    assert o2.range_idx == 3
+    assert o2.harness_filter == "pi"
+    assert o2.group_mode is .Model
+    assert o2.sessions_dir is .Some(_)
+
+    // Reject missing/flag-like value for --harness and --sessions-dir
+    let (e3, _) = parse_cli_args(["--harness", "--once"])
+    assert e3 is .Some(_)
+    let (e4, _) = parse_cli_args(["--sessions-dir", "--once"])
+    assert e4 is .Some(_)
+
+    // Metric fallback: cost (0) -> tokens (0) -> messages (5)
+    let today: i64 = 20445
+    let s = SessionData {
+        harness: "claude",
+        start_day_num: today,
+        models_used: ["anthropic/claude"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 5,
+            tokens: 0,
+            total_cost: 0.0,
+            by_model: [ModelDayStats { model: "anthropic/claude", messages: 5, tokens: 0, cost: 0.0 }],
+        }],
+    }
+    let ranges = build_all_ranges([s], today, "all", .Harness)
+    let gm = graph_metric_for_range(ranges.r7, .Cost)
+    assert gm.kind is .Messages
+    assert ranges.r7.sessions == 1
+    assert ranges.r7.total_messages == 5
+}

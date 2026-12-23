@@ -1,0 +1,165 @@
+namespace agent_breakdown_blood_tui
+
+priv fn normalize_harness_arg(raw: str) -> str {
+    let lower = to_ascii_lower(raw)
+    let raw_parts = lower.split(",")
+    let out: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let s = raw_parts[i].trim()
+        if s.is_empty() { continue }
+        let mapped = if s == "agy" || s == "antigravity-cli" {
+            "antigravity"
+        } else if s == "claude-code" {
+            "claude"
+        } else {
+            s
+        }
+        if mapped == "all" { return "all" }
+        out.push(mapped)
+    }
+    if out.is_empty() { return "all" }
+    std.text.join(out, ",")
+}
+
+priv fn is_missing_flag_value(args: [str], next_i: u64) -> bool {
+    if next_i >= args.len { return true }
+    let v = args[next_i]
+    v.is_empty() || v.starts_with("-")
+}
+
+pub fn parse_cli_args(args: [str]) -> (Option<str>, CliOptions) {
+    let opts = CliOptions {}
+    let explicit_group: Option<GroupMode> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.show_help = true
+            return (.None, opts)
+        } else if arg == "7" || arg == "7d" {
+            opts.range_idx = 0
+        } else if arg == "30" || arg == "30d" {
+            opts.range_idx = 1
+        } else if arg == "90" || arg == "90d" {
+            opts.range_idx = 2
+        } else if arg == "365" || arg == "365d" || arg == "1y" {
+            opts.range_idx = 3
+        } else if arg == "--ascii" {
+            opts.ascii_mode = true
+        } else if arg == "--once" || arg == "--no-interactive" {
+            opts.once = true
+        } else if arg == "--no-cache" {
+            opts.no_cache = true
+        } else if arg == "--harness" {
+            if is_missing_flag_value(args, i + 1) {
+                return (.Some("missing value for --harness"), opts)
+            }
+            i += 1
+            opts.harness_filter = normalize_harness_arg(args[i])
+        } else if arg == "-g" || arg == "--group" {
+            if is_missing_flag_value(args, i + 1) {
+                return (.Some("missing value for ${arg}"), opts)
+            }
+            i += 1
+            let g = to_ascii_lower(args[i])
+            explicit_group = if g.starts_with("har") { .Some(.Harness) } else { .Some(.Model) }
+        } else if arg == "-m" || arg == "--metric" {
+            if is_missing_flag_value(args, i + 1) {
+                return (.Some("missing value for ${arg}"), opts)
+            }
+            i += 1
+            let m = to_ascii_lower(args[i])
+            if m.starts_with("ses") { opts.mode_idx = 1 }
+            else if m.starts_with("msg") || m.starts_with("mes") { opts.mode_idx = 2 }
+            else if m.starts_with("cost") { opts.mode_idx = 3 }
+            else { opts.mode_idx = 0 }
+        } else if arg == "--sessions-dir" {
+            if is_missing_flag_value(args, i + 1) {
+                return (.Some("missing directory path for --sessions-dir"), opts)
+            }
+            i += 1
+            opts.sessions_dir = .Some(args[i].clone())
+            opts.harness_filter = "pi"
+        }
+        i += 1
+    }
+
+    opts.group_mode = match explicit_group {
+        .Some(g) => g
+        .None => if opts.harness_filter == "all" || opts.harness_filter.contains(",") { .Harness } else { .Model }
+    }
+    (.None, opts)
+}
+
+priv fn help_text() -> str {
+    let lines: Vec<str> = [
+        "Usage: agent-breakdown-blood-tui [7d|30d|90d|1y] [options]",
+        "",
+        "Options:",
+        "  --harness <all|pi|codex|antigravity|claude|omp|opencode>  Filter harnesses (comma-separated)",
+        "  -g, --group <harness|model>                               Group colors and rows (default: harness for all, model for single)",
+        "  -m, --metric <tokens|sessions|messages|cost>              Initial metric (default: tokens)",
+        "  --ascii                                                   Print ANSI block snapshot and exit",
+        "  --once                                                    Non-interactive snapshot and exit",
+        "  --sessions-dir <dir>                                      Override Pi sessions directory",
+        "  --no-cache                                                Bypass disk cache and re-scan all sources",
+        "  -h, --help                                                Show this help message",
+    ]
+    let joined = std.text.join(lines, "\n")
+    "${joined}\n"
+}
+
+priv fn write_stdout_checked(text: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(text)) {
+        .Ok(_) => 0u8
+        .Err(e) => {
+            if e.kind is .BrokenPipe { return 0u8 }
+            std.sys.Stdio.eprintln("agent-breakdown-blood-tui: failed to write stdout")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        let args = std.os.args()
+        let (err_opt, opts) = parse_cli_args(args.view_of())
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("agent-breakdown-blood-tui: ${msg}")
+            return 2u8
+        }
+        if opts.show_help {
+            return write_stdout_checked(help_text())
+        }
+
+        let ds = load_all_sessions(opts.sessions_dir, opts.no_cache)
+
+        // `--once` or `--ascii`: print exact CLI text/ANSI breakdown and exit cleanly.
+        if opts.once || opts.ascii_mode {
+            let ranges = build_all_ranges(ds.sessions.view_of(), ds.today_day_num, opts.harness_filter, opts.group_mode)
+            let out = render_cli_once_ascii(ranges, opts.range_idx, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
+            return write_stdout_checked(out)
+        }
+
+        // Interactive full-screen native Blood pkg/tui application.
+        let app_state = make_tui_state(
+            move ds.sessions,
+            ds.today_day_num,
+            opts.range_idx,
+            opts.mode_idx,
+            opts.harness_filter,
+            opts.group_mode,
+            opts.sessions_dir,
+            opts.no_cache,
+        )
+        run_tui_app(mut app_state)
+    }
+}

@@ -1,0 +1,225 @@
+namespace agent_breakdown_blood_tui
+
+priv struct AgyTurn {
+    pub ms: Option<i64>
+    pub model: Option<str>
+    pub in_tok: f64
+    pub cache_tok: f64
+    pub out_tok: f64
+    pub tok: u64
+}
+
+pub fn collect_antigravity_transcripts(
+    home: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+) -> (bool, Vec<(str, FileEntryMeta)>) needs { std.sys.Fs } {
+    let traces = std.path.join(home, "traces")
+    let roots: [str; 4] = [
+        "${home}/.gemini/antigravity-cli/brain",
+        "${home}/.gemini/antigravity/brain",
+        "${traces}/antigravity-cli/transcripts",
+        "${traces}/antigravity/transcripts",
+    ]
+    let out: Vec<(str, FileEntryMeta)> = []
+    let seen_convs: Set<str> = Set.new()
+    let all_ok = true
+
+    for r in 0..4u64 {
+        let root = roots[r]
+        let (rok, rex) = fs_exists_checked(root)
+        if !rok {
+            all_ok = false
+            continue
+        }
+        if !rex { continue }
+        let dirs = match (try std.sys.Fs.list(root)) {
+            .Ok(ds) => ds
+            .Err(e) => {
+                if !(e.kind is .NotFound || e.kind is .NotDir) { all_ok = false }
+                continue
+            }
+        }
+        for i in 0..dirs.len() {
+            if !(dirs[i].kind is .Dir) { continue }
+            let conv_id = dirs[i].name.clone()
+            let cands: [str; 4] = [
+                "${root}/${conv_id}/.system_generated/logs/transcript_full.jsonl",
+                "${root}/${conv_id}/.system_generated/logs/transcript.jsonl",
+                "${root}/${conv_id}/transcript_full.jsonl.zst",
+                "${root}/${conv_id}/transcript_full.jsonl",
+            ]
+            for c in 0..4u64 {
+                let cand = cands[c]
+                let (st_ok, st_opt) = stat_checked(cand)
+                if !st_ok {
+                    all_ok = false
+                    break
+                }
+                let .Some(st) = st_opt else { continue }
+                let day = timestamp_to_local_day_num(tz, st.modified)
+                if day >= start_cutoff_day {
+                    if seen_convs.insert(conv_id.clone()) {
+                        out.push((conv_id.clone(), FileEntryMeta {
+                            path: cand.clone(),
+                            mtime_ns: st.modified.ns,
+                            size: st.len,
+                        }))
+                    }
+                }
+                break
+            }
+        }
+    }
+    (all_ok, move out)
+}
+
+priv fn process_antigravity_line(
+    line: [u8],
+    tz: time.TimeZone,
+    mut started_ms: Option<i64>,
+    mut last_model: Option<str>,
+    mut turns: Vec<AgyTurn>,
+) {
+    let .Some(obj) = parse_strict_json_object(line) else { return }
+    let turn_ms: Option<i64> = .None
+    let raw_model: Option<str> = .None
+    let in_tok: f64 = 0.0
+    let cache_tok: f64 = 0.0
+    let out_tok: f64 = 0.0
+    let is_user_or_planner = false
+
+    let cur = obj
+    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "created_at") {
+            if cursor_opt_str(f.value) is .Some(s) {
+                turn_ms = parse_iso_to_ms_in_tz(s, tz)
+            }
+        } else if json_key_eq(f.key_raw, "model") {
+            if cursor_opt_str(f.value) is .Some(s) {
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    raw_model = .Some("antigravity/${tr}")
+                }
+            }
+        } else if json_key_eq(f.key_raw, "input_tokens") {
+            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if fk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+                if std.f64.is_finite(v) { in_tok = v }
+            }
+        } else if json_key_eq(f.key_raw, "cache_read_tokens") {
+            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if fk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+                if std.f64.is_finite(v) { cache_tok = v }
+            }
+        } else if json_key_eq(f.key_raw, "output_tokens") {
+            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if fk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+                if std.f64.is_finite(v) { out_tok = v }
+            }
+        } else if json_key_eq(f.key_raw, "type") {
+            if cursor_opt_str(f.value) is .Some(t) {
+                if t == "USER_INPUT" || t == "PLANNER_RESPONSE" {
+                    is_user_or_planner = true
+                }
+            }
+        }
+    }
+
+    if started_ms is .None && turn_ms is .Some(ms) {
+        started_ms = .Some(ms)
+    }
+    if raw_model is .Some(m) {
+        last_model = .Some(m.clone())
+    }
+    let tok_f = in_tok + cache_tok + out_tok
+    if !is_user_or_planner && !(tok_f > 0.0) { return }
+    let tok_u: u64 = if tok_f > 0.0 && std.f64.is_finite(tok_f) {
+        let r = std.f64.round(tok_f)
+        if r >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else { r.to_u64() }
+    } else {
+        0
+    }
+    turns.push(AgyTurn {
+        ms: turn_ms,
+        model: raw_model,
+        in_tok,
+        cache_tok,
+        out_tok,
+        tok: tok_u,
+    })
+}
+
+priv fn finalize_antigravity_turns(
+    started_ms: Option<i64>,
+    last_model: Option<str>,
+    turns: [AgyTurn],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> Option<SessionData> {
+    let .Some(s_ms) = started_ms else { return .None }
+    if turns.len == 0 { return .None }
+    let fallback_model = match last_model { .Some(m) => m.clone(), .None => "antigravity/unknown" }
+    let models_used: Vec<str> = []
+    let days: Vec<DayActivity> = []
+
+    for i in 0..turns.len {
+        let mk = match turns[i].model {
+            .Some(m) => m.clone()
+            .None => fallback_model.clone()
+        }
+        session_add_model_used(mut models_used, mk)
+        let cost = if turns[i].tok > 0 {
+            estimate_api_cost(pricing, mk, turns[i].in_tok, turns[i].cache_tok, 0.0, turns[i].out_tok, true)
+        } else {
+            0.0
+        }
+        let t_ms = match turns[i].ms { .Some(ms) => ms, .None => s_ms }
+        let day_num = ms_to_local_day_num(tz, t_ms)
+        session_add_activity(mut days, day_num, mk, 1, turns[i].tok, cost)
+    }
+
+    .Some(SessionData {
+        harness: "antigravity",
+        start_day_num: ms_to_local_day_num(tz, s_ms),
+        models_used: move models_used,
+        days: move days,
+    })
+}
+
+/// Stream-parse a single Antigravity transcript file. Returns `(false, .None)` on I/O or zstd error
+/// so callers never cache transient read failures.
+pub fn parse_antigravity_single_file(
+    file_path: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> (bool, Option<SessionData>) needs { std.sys.Fs } {
+    let started_ms: Option<i64> = .None
+    let last_model: Option<str> = .None
+    let turns: Vec<AgyTurn> = []
+
+    let ok = for_each_line_file(file_path) { line =>
+        process_antigravity_line(line, tz, mut started_ms, mut last_model, mut turns)
+    }
+    if !ok { return (false, .None) }
+    (true, finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing))
+}
+
+pub fn parse_antigravity_bytes(
+    data: [u8],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> Option<SessionData> {
+    let started_ms: Option<i64> = .None
+    let last_model: Option<str> = .None
+    let turns: Vec<AgyTurn> = []
+
+    let pos: u64 = 0
+    while next_nonempty_line(data, mut pos) is .Some(span) {
+        process_antigravity_line(data[span.start..span.end], tz, mut started_ms, mut last_model, mut turns)
+    }
+    finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing)
+}

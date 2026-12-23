@@ -1,0 +1,358 @@
+namespace agent_breakdown_blood_tui
+
+@derive(std.Json)
+pub struct CodexThreadRec {
+    pub id: str
+    pub created_ms: i64
+    pub updated_ms: i64
+    pub tokens_used: u64
+    pub model_key: str
+    pub rollout_path: str
+}
+
+@derive(Copy, std.Json)
+pub struct CodexTokenSplit {
+    pub total_tokens: u64
+    pub uncached: i64   // -1 means rollout scanned but no token_count found
+    pub cached: u64
+    pub cache_write: u64
+    pub output: u64
+}
+
+priv fn val_to_str_opt(v: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    match val {
+        bsqlite.OwnedVal.Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed => return .None }
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+priv fn val_to_i64_opt(v: Option<view bsqlite.OwnedVal>) -> Option<i64> {
+    let .Some(val) = v else { return .None }
+    match val {
+        bsqlite.OwnedVal.Int(n) => .Some(n)
+        bsqlite.OwnedVal.Real(f) => {
+            if std.f64.is_finite(f) && f >= -8_000_000_000_000.0 && f <= 8_000_000_000_000.0 {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn checked_secs_to_ms(secs: i64) -> i64 {
+    let clamped = if secs < -8_000_000_000 { -8_000_000_000 }
+        else if secs > 8_000_000_000 { 8_000_000_000 }
+        else { secs }
+    clamped * 1000
+}
+
+pub fn read_codex_sqlite_threads(home: str) -> (bool, Map<str, CodexThreadRec>) needs { std.sys.Fs } {
+    let traces = std.path.join(home, "traces")
+    let db_paths: [str; 2] = [
+        "${home}/.codex/state_5.sqlite",
+        "${traces}/codex/state_5.sqlite",
+    ]
+    let threads_by_id: Map<str, CodexThreadRec> = Map.with_capacity(512)
+    let all_ok = true
+
+    for d in 0..2u64 {
+        let db_path = db_paths[d]
+        let (ex_ok, ex) = fs_exists_checked(db_path)
+        if !ex_ok {
+            all_ok = false
+            continue
+        }
+        if !ex { continue }
+        let ok = try {
+            let db = bsqlite.Database.open(db_path)?
+            defer bsqlite.Database.close(move db)
+            let rs = db.query_params(
+                "SELECT id, rollout_path, created_at, created_at_ms, updated_at, model_provider, model, tokens_used FROM threads",
+                [],
+            )?
+            for r in 0..rs.len() {
+                let .Some(id) = val_to_str_opt(rs.cell(r, 0)) else { continue }
+                let rollout_path = val_to_str_opt(rs.cell(r, 1)) ?? ""
+                let created_at_s = val_to_i64_opt(rs.cell(r, 2)) ?? 0
+                let created_at_ms_col = val_to_i64_opt(rs.cell(r, 3)) ?? 0
+                let created_ms = if created_at_ms_col > 0 {
+                    created_at_ms_col
+                } else if created_at_s > 0 {
+                    checked_secs_to_ms(created_at_s)
+                } else {
+                    0
+                }
+                if created_ms <= 0 { continue }
+                let updated_at_s = val_to_i64_opt(rs.cell(r, 4))
+                let updated_ms = match updated_at_s { .Some(u) => checked_secs_to_ms(u), .None => created_ms }
+                let provider_raw = val_to_str_opt(rs.cell(r, 5)) ?? ""
+                let model_raw = val_to_str_opt(rs.cell(r, 6)) ?? ""
+                let prov = if provider_raw.is_empty() { "openai" } else { provider_raw }
+                let mdl = if model_raw.is_empty() { "codex" } else { model_raw }
+                let mk = model_key_from_parts(.Some(prov), .Some(mdl)) ?? "openai/codex"
+                let tok_raw = val_to_i64_opt(rs.cell(r, 7)) ?? 0
+                let tokens_used: u64 = if tok_raw > 0 { tok_raw.to_u64() } else { 0 }
+
+                let keep = match threads_by_id.get_view(id) {
+                    .Some(prev) => tokens_used >= prev.tokens_used
+                    .None => true
+                }
+                if keep {
+                    threads_by_id.insert(id.clone(), CodexThreadRec {
+                        id,
+                        created_ms,
+                        updated_ms,
+                        tokens_used,
+                        model_key: mk,
+                        rollout_path,
+                    })
+                }
+            }
+            true
+        } catch {
+            _ => false
+        }
+        if !ok { all_ok = false }
+    }
+    (all_ok, move threads_by_id)
+}
+
+priv struct CodexPromptRec {
+    dedup_key: str
+    sid: str
+    ms: i64
+}
+
+pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs { std.sys.Fs } {
+    let traces = std.path.join(home, "traces")
+    let paths: [str; 3] = [
+        "${home}/.codex/history.jsonl",
+        "${traces}/codex/history.jsonl",
+        "${traces}/codex/history.jsonl.zst",
+    ]
+    let prompts_by_session: Map<str, Vec<i64>> = Map.with_capacity(512)
+    let seen_prompts: Set<str> = Set.new()
+    let all_ok = true
+
+    for p in 0..3u64 {
+        let hp = paths[p]
+        let (ex_ok, ex) = fs_exists_checked(hp)
+        if !ex_ok {
+            all_ok = false
+            continue
+        }
+        if !ex { continue }
+        let file_prompts: Vec<CodexPromptRec> = []
+        let ok = for_each_line_file(hp) { line =>
+            let .Some(obj) = parse_strict_json_object(line) else { return }
+            let sid_opt: Option<str> = .None
+            let ts_opt: Option<f64> = .None
+            let cur = obj
+            while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+                if json_key_eq(f.key_raw, "session_id") {
+                    sid_opt = cursor_opt_str(f.value)
+                } else if json_key_eq(f.key_raw, "ts") {
+                    let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+                    if tk is .Number {
+                        let v = f.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                        if std.f64.is_finite(v) { ts_opt = .Some(v) }
+                    }
+                }
+            }
+            let .Some(sid) = sid_opt else { return }
+            let .Some(ts_f) = ts_opt else { return }
+            let ts_bits = if ts_f == 0.0 { 0u64 } else { std.f64.to_bits(ts_f) }
+            let dedup_key = "${sid}:${ts_bits}"
+            let ms_f = if ts_f > 1e12 { ts_f } else { ts_f * 1000.0 }
+            if !std.f64.is_finite(ms_f) || ms_f < -8_000_000_000_000.0 || ms_f > 8_000_000_000_000.0 { return }
+            let ms = std.f64.trunc(ms_f).to_i64()
+            file_prompts.push(CodexPromptRec { dedup_key, sid, ms })
+        }
+        if !ok {
+            all_ok = false
+        } else {
+            for i in 0..file_prompts.len() {
+                let rec = file_prompts[i]
+                if seen_prompts.insert(rec.dedup_key.clone()) {
+                    prompts_by_session.push_entry(rec.sid.clone(), rec.ms)
+                }
+            }
+        }
+    }
+    (all_ok, move prompts_by_session)
+}
+
+pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> (bool, Option<str>) needs { std.sys.Fs } {
+    if rollout_path.is_empty() { return (true, .None) }
+    let (ok1, ex1) = fs_exists_checked(rollout_path)
+    if !ok1 { return (false, .None) }
+    if ex1 { return (true, .Some(rollout_path.clone())) }
+    let zst = "${rollout_path}.zst"
+    let (ok2, ex2) = fs_exists_checked(zst)
+    if !ok2 { return (false, .None) }
+    if ex2 { return (true, .Some(zst)) }
+    let base = path_basename(rollout_path)
+    let trace_zst = "${home}/traces/codex/sessions/${base}.zst"
+    let (ok3, ex3) = fs_exists_checked(trace_zst)
+    if !ok3 { return (false, .None) }
+    if ex3 { return (true, .Some(trace_zst)) }
+    (true, .None)
+}
+
+priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {
+    if line.len == 0 { return }
+    // Fast byte pre-filter: skip 99% of rollout lines before touching JSON parser;
+    // bypass pre-filter if line contains `\u` unicode escape so escaped JSON keys are never missed.
+    if !bytes_contains_str(line, "\"total_token_usage\"") && !bytes_contains_str(line, "\\u") { return }
+    let .Some(obj) = parse_strict_json_object(line) else { return }
+    let payload = obj.field("payload") catch { std.json.Bad { .. } => return }
+    let info = payload.field("info") catch { std.json.Bad { .. } => return }
+    let tc = info.field("total_token_usage") catch { std.json.Bad { .. } => return }
+    let tk = tc.kind() catch { std.json.Bad { .. } => return }
+    if !(tk is .Object) { return }
+
+    let total_tok: f64 = 0.0
+    let input_tok: f64 = 0.0
+    let cached_tok: f64 = 0.0
+    let cw_tok: f64 = 0.0
+    let output_tok: f64 = 0.0
+    let tcur = tc
+    while (tcur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "total_tokens") {
+            // Match JS `typeof tc.total_tokens === "number" && tc.total_tokens > 0`.
+            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if fk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+                if std.f64.is_finite(v) && v > 0.0 { total_tok = v }
+            }
+        } else if json_key_eq(f.key_raw, "input_tokens") {
+            input_tok = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "cached_input_tokens") {
+            cached_tok = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "cache_write_input_tokens") {
+            cw_tok = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "output_tokens") {
+            output_tok = cursor_positive_num(f.value)
+        }
+    }
+    if total_tok > 0.0 {
+        let uncached_f = input_tok - cached_tok - cw_tok
+        let uncached_i: i64 = if uncached_f > 0.0 && std.f64.is_finite(uncached_f) {
+            let r = std.f64.round(uncached_f)
+            if r >= 9_000_000_000_000_000_000.0 { 9_000_000_000_000_000_000 } else { r.to_i64() }
+        } else {
+            0
+        }
+        latest = .Some(CodexTokenSplit {
+            total_tokens: std.f64.round(total_tok).to_u64(),
+            uncached: uncached_i,
+            cached: std.f64.round(cached_tok).to_u64(),
+            cache_write: std.f64.round(cw_tok).to_u64(),
+            output: std.f64.round(output_tok).to_u64(),
+        })
+    }
+}
+
+/// Fast byte-prefiltered streaming scan of a Codex rollout file (`.jsonl` or `.jsonl.zst`).
+/// Returns `(ok, split)` so failed I/O or corrupt zstd streams are never cached as empty.
+pub fn scan_codex_rollout_split(file_path: str) -> (bool, Option<CodexTokenSplit>) needs { std.sys.Fs } {
+    let latest: Option<CodexTokenSplit> = .None
+    let ok = for_each_line_file(file_path) { line =>
+        scan_codex_line_into(line, mut latest)
+    }
+    if !ok { return (false, .None) }
+    (true, latest)
+}
+
+pub fn scan_codex_rollout_bytes(data: [u8]) -> Option<CodexTokenSplit> {
+    let latest: Option<CodexTokenSplit> = .None
+    let pos: u64 = 0
+    while next_nonempty_line(data, mut pos) is .Some(span) {
+        scan_codex_line_into(data[span.start..span.end], mut latest)
+    }
+    latest
+}
+
+pub fn estimate_codex_thread_cost(
+    pricing: PricingCatalog,
+    thread: CodexThreadRec,
+    split: Option<CodexTokenSplit>,
+) -> f64 {
+    if thread.tokens_used == 0 { return 0.0 }
+    if split is .Some(sp) && sp.uncached >= 0 {
+        return estimate_api_cost(
+            pricing,
+            thread.model_key,
+            sp.uncached.to_f64(),
+            sp.cached.to_f64(),
+            sp.cache_write.to_f64(),
+            sp.output.to_f64(),
+            false,
+        )
+    }
+    let t = thread.tokens_used.to_f64()
+    if thread.tokens_used <= 35000 {
+        return estimate_api_cost(pricing, thread.model_key, t * 0.8, t * 0.19, 0.0, t * 0.01, false)
+    }
+    estimate_api_cost(pricing, thread.model_key, t * 0.06, t * 0.937, 0.0, t * 0.003, false)
+}
+
+pub fn build_codex_sessions(
+    threads: [CodexThreadRec],
+    prompts_by_session: Map<str, Vec<i64>>,
+    splits_by_id: Map<str, CodexTokenSplit>,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    start_cutoff_day: i64,
+) -> Vec<SessionData> {
+    let sessions: Vec<SessionData> = []
+    for i in 0..threads.len {
+        let th = threads[i].clone()
+        let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
+        let end_day = ms_to_local_day_num(tz, end_ms)
+        let has_prompts = prompts_by_session.contains_str(th.id)
+        if end_day < start_cutoff_day && !has_prompts { continue }
+
+        let start_day = ms_to_local_day_num(tz, th.created_ms)
+        let split_opt = splits_by_id.lookup_str(th.id)
+        let thread_cost = estimate_codex_thread_cost(pricing, th, split_opt)
+        let models_used: Vec<str> = [th.model_key.clone()]
+        let days: Vec<DayActivity> = []
+
+        if prompts_by_session.get_view_str(th.id) is .Some(ptimes) && !ptimes.is_empty() {
+            let per_day: Map<i64, u64> = Map.new()
+            for j in 0..ptimes.len() {
+                let dnum = ms_to_local_day_num(tz, ptimes[j])
+                let idx = per_day.ensure(dnum, 0)
+                let vals = per_day.values_view_mut()
+                vals[idx] = sat_add_u64(vals[idx], 1)
+            }
+            let total_prompts = ptimes.len().to_f64()
+            let dk = per_day.keys_view()
+            let dv = per_day.values_view()
+            for j in 0..dk.len {
+                let count = dv[j]
+                let frac = count.to_f64() / total_prompts
+                let tok = std.f64.round(th.tokens_used.to_f64() * frac).to_u64()
+                session_add_activity(mut days, dk[j], th.model_key, sat_add_u64(count, count), tok, thread_cost * frac)
+            }
+        } else {
+            let msg_count: u64 = if th.tokens_used > 0 { 2 } else { 0 }
+            session_add_activity(mut days, start_day, th.model_key, msg_count, th.tokens_used, thread_cost)
+        }
+
+        sessions.push(SessionData {
+            harness: "codex",
+            start_day_num: start_day,
+            models_used: move models_used,
+            days: move days,
+        })
+    }
+    sessions
+}

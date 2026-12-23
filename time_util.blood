@@ -1,0 +1,222 @@
+namespace agent_breakdown_blood_tui
+
+pub const MONTHS_SHORT: [str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+]
+
+pub struct LoadedTz {
+    pub tz: time.TimeZone
+    pub sig: str
+}
+
+priv fn try_parse_tzif_file(path: str) -> Option<(time.TimeZone, u64)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let tz = time.TimeZone.parse(raw.view_of()) catch { time.TzError { .. } => return .None }
+    let h = fnv1a_bytes(14695981039346656037u64, raw.view_of())
+    .Some((tz, h))
+}
+
+priv fn parse_tz_env_spec(raw_tz: str) -> Option<(time.TimeZone, u64)> needs { std.sys.Fs } {
+    let spec = if raw_tz.starts_with(":") { raw_tz[1..raw_tz.len()].clone() } else { raw_tz.clone() }
+    if spec.is_empty() { return .None }
+    if spec == "UTC" || spec == "GMT" || spec == "Etc/UTC" || spec == "Etc/GMT" || spec == "Z" {
+        let h = fnv1a_bytes(14695981039346656037u64, "UTC")
+        return .Some((time.TimeZone.utc(), h))
+    }
+    if spec.starts_with("/") {
+        return try_parse_tzif_file(spec)
+    }
+    if time.is_valid_zone_name(spec) {
+        let dirs: [str; 2] = ["/usr/share/zoneinfo", "/var/db/timezone/zoneinfo"]
+        for i in 0..2u64 {
+            let candidate = std.path.join(dirs[i], spec)
+            if try_parse_tzif_file(candidate) is .Some(pair) {
+                return .Some(pair)
+            }
+        }
+    }
+    .None
+}
+
+/// Load local timezone honoring `TZ` env var (IANA name, absolute TZif path, or UTC/GMT),
+/// falling back to `/etc/localtime`, and finally UTC. Returns both `TimeZone` and a strong
+/// content signature for cache invalidation.
+pub fn load_local_tz_with_sig(now_secs: i64) -> LoadedTz needs { std.sys.Fs, std.sys.Env } {
+    let env_tz = std.sys.Env.var("TZ") ?? ""
+    if !env_tz.is_empty() {
+        if parse_tz_env_spec(env_tz) is .Some((tz, bytes_h)) {
+            let info = tz.offset_at(now_secs)
+            let tc = tz.transition_count()
+            let foot = tz.footer() ?? ""
+            return LoadedTz {
+                tz,
+                sig: "env:${env_tz}:${info.offset_secs}:${tc}:${foot}:${bytes_h}",
+            }
+        }
+    }
+    if try_parse_tzif_file("/etc/localtime") is .Some((tz, bytes_h)) {
+        let info = tz.offset_at(now_secs)
+        let tc = tz.transition_count()
+        let foot = tz.footer() ?? ""
+        return LoadedTz {
+            tz,
+            sig: "sys:${env_tz}:${info.offset_secs}:${tc}:${foot}:${bytes_h}",
+        }
+    }
+    let tz = time.TimeZone.utc()
+    LoadedTz {
+        tz,
+        sig: "utc:${env_tz}",
+    }
+}
+
+pub fn load_local_tz() -> time.TimeZone needs { std.sys.Fs, std.sys.Env } {
+    load_local_tz_with_sig(0).tz
+}
+
+pub fn timestamp_to_local_day_num(tz: time.TimeZone, ts: std.time.Timestamp) -> i64 {
+    let dt = tz.date_time_at(ts)
+    std.time.days_from_civil(dt.date)
+}
+
+pub fn ms_to_local_day_num(tz: time.TimeZone, ms: i64) -> i64 {
+    // Clamp Unix milliseconds to safe nanosecond range before multiplying by 1_000_000.
+    let clamped = if ms < -8_000_000_000_000 { -8_000_000_000_000 }
+        else if ms > 8_000_000_000_000 { 8_000_000_000_000 }
+        else { ms }
+    let ns: i64 = clamped * 1_000_000
+    timestamp_to_local_day_num(tz, std.time.Timestamp { ns })
+}
+
+pub fn day_num_to_date(day_num: i64) -> std.time.Date {
+    let clamped = if day_num < std.time.CIVIL_MIN_DAY { std.time.CIVIL_MIN_DAY }
+        else if day_num > std.time.CIVIL_MAX_DAY { std.time.CIVIL_MAX_DAY }
+        else { day_num }
+    std.time.civil_from_days(clamped)
+}
+
+pub fn day_num_to_key(day_num: i64) -> str {
+    std.time.format_date(day_num_to_date(day_num))
+}
+
+/// Monday = 0, Tuesday = 1, ..., Sunday = 6 (matches JS `(date.getDay() + 6) % 7`).
+pub fn monday_index(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+/// Parse an ISO-8601 / RFC3339 timestamp string into Unix milliseconds.
+/// Matches JS `new Date(s)` semantics:
+/// - Date-only `YYYY-MM-DD` is UTC midnight.
+/// - Explicit offset (`Z` or `±HH:MM`) is parsed as RFC3339 UTC instant.
+/// - Offsetless datetime (`YYYY-MM-DDTHH:MM:SS[.fff]` or space-separated) is interpreted as local
+///   wall-clock time in `tz` via `TimeZone.resolve_local`.
+pub fn parse_iso_to_ms_in_tz(s: str, tz: time.TimeZone) -> Option<i64> {
+    let trimmed = s.trim()
+    if trimmed.len() < 10 { return .None }
+    if trimmed.len() == 10 {
+        // Date-only "YYYY-MM-DD" (ES spec: UTC midnight).
+        let d = std.time.parse_date(trimmed) catch { std.Malformed => return .None }
+        let days = std.time.days_from_civil(d)
+        return .Some(days * 86_400_000)
+    }
+    if (try std.time.parse_rfc3339(trimmed)) is .Ok(ts) {
+        return .Some(ts.ns / 1_000_000)
+    }
+    parse_iso_fallback_ms(trimmed, tz)
+}
+
+pub fn parse_iso_to_ms(s: str) -> Option<i64> {
+    parse_iso_to_ms_in_tz(s, time.TimeZone.utc())
+}
+
+priv fn parse_iso_fallback_ms(s: str, tz: time.TimeZone) -> Option<i64> {
+    // Normalize space separator at index 10 to 'T'; detect whether a timezone designator is present.
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1)
+    let has_tz = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if i == 10 && b == ' ' {
+            buf.push_byte('T')
+        } else {
+            if i > 10 && (b == 'Z' || b == 'z' || b == '+' || b == '-') {
+                has_tz = true
+            }
+            buf.push_byte(b)
+        }
+    }
+    if !has_tz {
+        buf.push_byte('Z')
+    }
+    let norm = buf.to_str() catch { std.Malformed => return .None }
+    let ts = std.time.parse_rfc3339(norm) catch { std.Malformed => return .None }
+    let raw_ms = ts.ns / 1_000_000
+    if has_tz {
+        return .Some(raw_ms)
+    }
+    // Offsetless datetime: `raw_ms` currently represents local wall-clock epoch ms.
+    // Resolve local wall-clock seconds in `tz` to obtain UTC epoch ms.
+    let local_secs = raw_ms / 1000
+    let rem_ms = raw_ms % 1000
+    let offset_secs: i64 = match tz.resolve_local(local_secs) {
+        .Unique(z) => z.offset_secs.to_i64()
+        .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64()
+        .Gap { after, .. } => after.offset_secs.to_i64()
+    }
+    let utc_secs = local_secs - offset_secs
+    .Some(utc_secs * 1000 + rem_ms)
+}
+
+/// Parse Pi/OMP filename timestamp prefix: `YYYY-MM-DDTHH-MM-SS-mmmZ_...`
+pub fn parse_pi_filename_ms(name: str) -> Option<i64> {
+    if name.len() < 25 { return .None }
+    if name.byte(4) != '-' || name.byte(7) != '-' || name.byte(10) != 'T'
+        || name.byte(13) != '-' || name.byte(16) != '-' || name.byte(19) != '-'
+        || name.byte(23) != 'Z' || name.byte(24) != '_' {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(24)
+    for i in 0..24u64 {
+        let b = name.byte(i)
+        if i == 13 || i == 16 {
+            buf.push_byte(':')
+        } else if i == 19 {
+            buf.push_byte('.')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let iso = buf.to_str() catch { std.Malformed => return .None }
+    parse_iso_to_ms(iso)
+}
+
+pub fn path_basename(p: str) -> str {
+    let n = p.len()
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            return p[i + 1..n].clone()
+        }
+    }
+    p.clone()
+}
+
+pub fn canonical_session_stem(file_path: str) -> str {
+    let base = path_basename(file_path)
+    if base.ends_with(".jsonl.zst") && base.len() >= 10 {
+        return base[0..base.len() - 10].clone()
+    }
+    if base.ends_with(".jsonl") && base.len() >= 6 {
+        return base[0..base.len() - 6].clone()
+    }
+    base
+}

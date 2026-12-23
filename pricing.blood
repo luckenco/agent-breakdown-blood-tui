@@ -1,0 +1,386 @@
+namespace agent_breakdown_blood_tui
+
+@derive(Copy)
+pub struct PriceTier {
+    pub input_tokens_above: f64
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64
+    pub cache_write: f64
+}
+
+pub struct PriceRate {
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64
+    pub cache_write: f64
+    pub tiers: Vec<PriceTier> = []
+}
+
+pub struct PricingCatalog {
+    pub rates: Map<str, PriceRate>
+}
+
+priv fn tier1(above: f64, input: f64, output: f64, cr: f64, cw: f64) -> Vec<PriceTier> {
+    [PriceTier { input_tokens_above: above, input, output, cache_read: cr, cache_write: cw }]
+}
+
+priv fn add_fb(mut m: Map<str, PriceRate>, id: str, input: f64, output: f64, cr: f64, cw: f64) {
+    m.insert(id.clone(), PriceRate { input, output, cache_read: cr, cache_write: cw })
+}
+
+priv fn add_fb_tiered(
+    mut m: Map<str, PriceRate>,
+    id: str,
+    input: f64,
+    output: f64,
+    cr: f64,
+    cw: f64,
+    above: f64,
+    t_in: f64,
+    t_out: f64,
+    t_cr: f64,
+    t_cw: f64,
+) {
+    m.insert(id.clone(), PriceRate {
+        input,
+        output,
+        cache_read: cr,
+        cache_write: cw,
+        tiers: tier1(above, t_in, t_out, t_cr, t_cw),
+    })
+}
+
+pub fn build_fallback_pricing() -> PricingCatalog {
+    let m: Map<str, PriceRate> = Map.with_capacity(128)
+    add_fb_tiered(mut m, "gpt-6.2-astra", 8.0, 40.0, 0.4, 10.0, 272000.0, 16.0, 60.0, 0.8, 20.0)
+    add_fb_tiered(mut m, "gpt-6.2-sol", 2.0, 10.0, 0.1, 2.5, 272000.0, 4.0, 15.0, 0.2, 5.0)
+    add_fb_tiered(mut m, "gpt-6.1-sol", 2.0, 10.0, 0.1, 2.5, 272000.0, 4.0, 15.0, 0.2, 5.0)
+    add_fb_tiered(mut m, "gpt-6.1-terra", 1.0, 5.0, 0.05, 1.25, 272000.0, 2.0, 7.5, 0.1, 2.5)
+    add_fb_tiered(mut m, "gpt-6-astra", 10.0, 50.0, 1.0, 12.5, 272000.0, 20.0, 75.0, 2.0, 25.0)
+    add_fb_tiered(mut m, "gpt-6-sol", 2.0, 10.0, 0.2, 2.5, 272000.0, 4.0, 15.0, 0.4, 5.0)
+    add_fb(mut m, "gpt-6-luna", 0.1, 0.5, 0.01, 0.125)
+    add_fb_tiered(mut m, "gpt-5.6-sol", 4.0, 20.0, 0.4, 5.0, 272000.0, 8.0, 30.0, 0.8, 10.0)
+    add_fb_tiered(mut m, "gpt-5.6-terra", 2.0, 12.0, 0.2, 2.5, 272000.0, 4.0, 18.0, 0.4, 5.0)
+    add_fb(mut m, "gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25)
+    add_fb(mut m, "gpt-5.6-cyber", 12.5, 75.0, 1.25, 15.625)
+    add_fb_tiered(mut m, "gpt-5.5", 5.0, 30.0, 0.5, 0.0, 272000.0, 10.0, 45.0, 1.0, 0.0)
+    add_fb_tiered(mut m, "gpt-5.4", 2.5, 15.0, 0.25, 0.0, 272000.0, 5.0, 22.5, 0.5, 0.0)
+    add_fb(mut m, "gpt-5.4-mini", 0.75, 4.5, 0.075, 0.0)
+    add_fb(mut m, "gpt-5.3-codex", 1.75, 14.0, 0.175, 0.0)
+    add_fb(mut m, "codex-auto-review", 1.75, 14.0, 0.175, 0.0)
+    add_fb(mut m, "gpt-5.2", 1.75, 14.0, 0.175, 0.0)
+    add_fb(mut m, "gpt-5.1", 1.25, 10.0, 0.125, 0.0)
+    add_fb(mut m, "gpt-5", 1.25, 10.0, 0.125, 0.0)
+    add_fb(mut m, "gpt-5-mini", 0.25, 2.0, 0.025, 0.0)
+    add_fb(mut m, "o3", 2.0, 8.0, 0.5, 0.0)
+    add_fb(mut m, "claude-opus-5-5", 4.0, 20.0, 0.2, 5.0)
+    add_fb(mut m, "claude-opus-5", 5.0, 25.0, 0.5, 6.25)
+    add_fb(mut m, "claude-opus-4-8", 5.0, 25.0, 0.5, 6.25)
+    add_fb(mut m, "claude-opus-4-7", 5.0, 25.0, 0.5, 6.25)
+    add_fb(mut m, "claude-opus-4-6", 5.0, 25.0, 0.5, 6.25)
+    add_fb(mut m, "claude-opus-4-5", 5.0, 25.0, 0.5, 6.25)
+    add_fb(mut m, "claude-fable-5-2", 8.0, 40.0, 0.2, 10.0)
+    add_fb(mut m, "claude-fable-5-1", 10.0, 50.0, 0.25, 12.5)
+    add_fb(mut m, "claude-fable-5", 10.0, 50.0, 1.0, 12.5)
+    add_fb(mut m, "claude-sonnet-5-5", 2.0, 10.0, 0.1, 2.5)
+    add_fb(mut m, "claude-sonnet-5", 2.0, 10.0, 0.2, 2.5)
+    add_fb(mut m, "claude-sonnet-4-6", 3.0, 15.0, 0.3, 3.75)
+    add_fb(mut m, "claude-sonnet-4-5", 3.0, 15.0, 0.3, 3.75)
+    add_fb_tiered(mut m, "claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125, 100000.0, 0.5, 2.5, 0.05, 0.625)
+    add_fb(mut m, "claude-haiku-4-5", 1.0, 5.0, 0.1, 1.25)
+    add_fb(mut m, "gemini-4-argon", 4.0, 20.0, 0.2, 0.0)
+    add_fb(mut m, "gemini-4-carbon", 4.0, 20.0, 0.2, 0.0)
+    add_fb(mut m, "gemini-4-neon", 3.0, 15.0, 0.15, 0.0)
+    add_fb(mut m, "gemini-4-hydrogen", 1.5, 7.5, 0.075, 0.0)
+    add_fb(mut m, "gemini-pro-orchestrator", 4.0, 20.0, 0.2, 0.0)
+    add_fb(mut m, "gemini-pro-orchestrator-argon", 4.0, 20.0, 0.2, 0.0)
+    add_fb(mut m, "gemini-pro-orchestrator-neon", 3.0, 15.0, 0.15, 0.0)
+    add_fb(mut m, "gemini-3.5-flash", 1.5, 9.0, 0.15, 0.0)
+    add_fb(mut m, "gemini-3.1-pro-preview", 2.0, 12.0, 0.2, 0.0)
+    add_fb(mut m, "gemini-2.5-pro", 0.75, 3.75, 0.075, 0.0)
+    add_fb(mut m, "gemini-2.5-flash", 0.3, 2.5, 0.03, 0.0)
+    PricingCatalog { rates: move m }
+}
+
+priv fn parse_cost_obj(c: std.json.Cursor) -> Option<PriceRate> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) { return .None }
+    let inp: f64 = 0.0
+    let out: f64 = 0.0
+    let cr: f64 = 0.0
+    let cw: f64 = 0.0
+    let tiers: Vec<PriceTier> = []
+    let cur = c
+    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "input") {
+            let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if std.f64.is_finite(v) { inp = v }
+        } else if json_key_eq(f.key_raw, "output") {
+            let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if std.f64.is_finite(v) { out = v }
+        } else if json_key_eq(f.key_raw, "cacheRead") {
+            let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if std.f64.is_finite(v) { cr = v }
+        } else if json_key_eq(f.key_raw, "cacheWrite") {
+            let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if std.f64.is_finite(v) { cw = v }
+        } else if json_key_eq(f.key_raw, "tiers") {
+            let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if tk is .Array {
+                let arr = f.value
+                while (arr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(el) {
+                    let ek = el.kind() catch { std.json.Bad { .. } => .Null }
+                    if !(ek is .Object) { continue }
+                    let has_above = false
+                    let above: f64 = 0.0
+                    let t_in: f64 = -1.0
+                    let t_out: f64 = -1.0
+                    let t_cr: f64 = -1.0
+                    let t_cw: f64 = -1.0
+                    let ec = el
+                    while (ec.next_field() catch { std.json.Bad { .. } => .None }) is .Some(tf) {
+                        if json_key_eq(tf.key_raw, "inputTokensAbove") {
+                            let v = tf.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                            if std.f64.is_finite(v) && v >= 0.0 { above = v; has_above = true }
+                        } else if json_key_eq(tf.key_raw, "input") {
+                            t_in = tf.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                        } else if json_key_eq(tf.key_raw, "output") {
+                            t_out = tf.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                        } else if json_key_eq(tf.key_raw, "cacheRead") {
+                            t_cr = tf.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                        } else if json_key_eq(tf.key_raw, "cacheWrite") {
+                            t_cw = tf.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                        }
+                    }
+                    if has_above {
+                        tiers.push(PriceTier {
+                            input_tokens_above: above,
+                            input: t_in,
+                            output: t_out,
+                            cache_read: t_cr,
+                            cache_write: t_cw,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if !(inp > 0.0) && !(out > 0.0) { return .None }
+    // Resolve any omitted tier fields (-1.0 sentinel) against base rate.
+    for i in 0..tiers.len() {
+        if tiers[i].input < 0.0 { tiers[i].input = inp }
+        if tiers[i].output < 0.0 { tiers[i].output = out }
+        if tiers[i].cache_read < 0.0 { tiers[i].cache_read = cr }
+        if tiers[i].cache_write < 0.0 { tiers[i].cache_write = cw }
+    }
+    .Some(PriceRate { input: inp, output: out, cache_read: cr, cache_write: cw, tiers: move tiers })
+}
+
+priv fn overlay_pricing_json(mut rates: Map<str, PriceRate>, bytes: [u8]) {
+    let .Some(root) = parse_strict_json_object(bytes) else { return }
+    while (root.next_field() catch { std.json.Bad { .. } => .None }) is .Some(gf) {
+        let gk = gf.value.kind() catch { std.json.Bad { .. } => .Null }
+        if !(gk is .Object) { continue }
+        let gcur = gf.value
+        while (gcur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(ef) {
+            let ek = ef.value.kind() catch { std.json.Bad { .. } => .Null }
+            if !(ek is .Object) { continue }
+            let id_opt: Option<str> = .None
+            let rate_opt: Option<PriceRate> = .None
+            let ecur = ef.value
+            while (ecur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(fld) {
+                if json_key_eq(fld.key_raw, "id") {
+                    id_opt = cursor_opt_str(fld.value)
+                } else if json_key_eq(fld.key_raw, "cost") {
+                    rate_opt = parse_cost_obj(fld.value)
+                }
+            }
+            let .Some(raw_id) = id_opt else { continue }
+            let .Some(rate) = rate_opt else { continue }
+            let id = to_ascii_lower(raw_id)
+            if !rates.contains_str(id) {
+                rates.insert(id.clone(), rate.clone())
+            }
+            let last_slash: Option<u64> = .None
+            for i in 0..id.len() {
+                if id.byte(i) == '/' { last_slash = .Some(i) }
+            }
+            if last_slash is .Some(pos) {
+                let bare = id[pos + 1..id.len()].clone()
+                if !rates.contains_str(bare) {
+                    rates.insert(bare, rate)
+                }
+            }
+        }
+    }
+}
+
+pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std.sys.Env } {
+    let cat = build_fallback_pricing()
+    let bun_root = match std.sys.Env.var("BUN_INSTALL") {
+        .Some(v) if !v.is_empty() => v
+        _ => {
+            let xdg = match std.sys.Env.var("XDG_DATA_HOME") {
+                .Some(d) if !d.is_empty() => d
+                _ => std.path.join(std.path.join(home, ".local"), "share")
+            }
+            std.path.join(xdg, "bun")
+        }
+    }
+    let dir = "${bun_root}/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+    if !fs_exists(dir) { return cat }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return cat }
+    // Sort filenames deterministically for consistent overlay order.
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".json") {
+            names.push(entries[i].name.clone())
+        }
+    }
+    names.sort()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..names.len() {
+        buf.clear()
+        let full = std.path.join(dir, names[i])
+        let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+        if ok {
+            overlay_pricing_json(mut cat.rates, buf.view_of())
+        }
+    }
+    cat
+}
+
+priv fn push_f64_bits(mut buf: std.bytes.Bytes, x: f64) {
+    let bits: u64 = if x == 0.0 { 0u64 } else { std.f64.to_bits(x) }
+    buf.push_u64_le(bits)
+}
+
+/// Content fingerprint over the resolved pricing catalog using exact IEEE-754 float bits for
+/// every key, rate, and tier so even tiny rate changes invalidate cached pre-computed costs.
+pub fn pricing_catalog_fingerprint(cat: PricingCatalog) -> str {
+    let keys = cat.rates.keys()
+    keys.sort()
+    let h: u64 = 14695981039346656037u64
+    let buf = std.bytes.Bytes.with_capacity(128)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(r) = cat.rates.get_view_str(k) else { continue }
+        buf.clear()
+        buf.push_str(k)
+        buf.push_byte(0u8)
+        push_f64_bits(mut buf, r.input)
+        push_f64_bits(mut buf, r.output)
+        push_f64_bits(mut buf, r.cache_read)
+        push_f64_bits(mut buf, r.cache_write)
+        buf.push_u64_le(r.tiers.len())
+        for j in 0..r.tiers.len() {
+            push_f64_bits(mut buf, r.tiers[j].input_tokens_above)
+            push_f64_bits(mut buf, r.tiers[j].input)
+            push_f64_bits(mut buf, r.tiers[j].output)
+            push_f64_bits(mut buf, r.tiers[j].cache_read)
+            push_f64_bits(mut buf, r.tiers[j].cache_write)
+        }
+        h = fnv1a_bytes(h, buf.view_of())
+    }
+    std.text.show(h)
+}
+
+priv fn strip_effort_suffix(s: str) -> str {
+    let suffixes: [str; 12] = [
+        "-tiered-minimal", "-tiered-low", "-tiered-medium", "-tiered-high", "-tiered-xhigh", "-tiered-max",
+        "-minimal", "-low", "-medium", "-high", "-xhigh", "-max",
+    ]
+    for i in 0..12u64 {
+        let sfx = suffixes[i]
+        if s.ends_with(sfx) {
+            return s[0..s.len() - sfx.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn strip_date8_suffix(s: str) -> str {
+    let n = s.len()
+    if n < 9 || s.byte(n - 9) != '-' { return s.clone() }
+    for i in (n - 8)..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return s.clone() }
+    }
+    s[0..n - 9].clone()
+}
+
+priv fn strip_model_suffixes(raw: str) -> str {
+    let s1 = strip_effort_suffix(raw)
+    let s2 = strip_date8_suffix(s1)
+    if s2.ends_with("-latest") {
+        return s2[0..s2.len() - 7].clone()
+    }
+    s2
+}
+
+pub fn PricingCatalog.lookup(cat: PricingCatalog, model_key: str) -> Option<PriceRate> {
+    if model_key.is_empty() { return .None }
+    let lower_raw = to_ascii_lower(model_key)
+    let lower = if lower_raw.starts_with("~") { lower_raw[1..lower_raw.len()].clone() } else { lower_raw }
+
+    let candidates: Vec<str> = [lower.clone()]
+    // Find first and last '/' for segments.slice(1).join("/") and last segment.
+    let first_slash: Option<u64> = .None
+    let last_slash: Option<u64> = .None
+    for i in 0..lower.len() {
+        if lower.byte(i) == '/' {
+            if first_slash is .None { first_slash = .Some(i) }
+            last_slash = .Some(i)
+        }
+    }
+    if first_slash is .Some(fs) {
+        candidates.push(lower[fs + 1..lower.len()].clone())
+    }
+    if last_slash is .Some(ls) {
+        let last = lower[ls + 1..lower.len()].clone()
+        if candidates.len() < 2 || candidates[1] != last {
+            candidates.push(last)
+        }
+    }
+
+    for i in 0..candidates.len() {
+        let cand = candidates[i].clone()
+        if cat.rates.lookup_str(cand) is .Some(r) {
+            return .Some(r)
+        }
+        let stripped = strip_model_suffixes(cand)
+        if cat.rates.lookup_str(stripped) is .Some(r) {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+pub fn estimate_api_cost(
+    cat: PricingCatalog,
+    model_key: str,
+    uncached_input: f64,
+    cache_read: f64,
+    cache_write: f64,
+    output: f64,
+    allow_tiers: bool,
+) -> f64 {
+    let .Some(rate) = cat.lookup(model_key) else { return 0.0 }
+    let in_rate = rate.input
+    let out_rate = rate.output
+    let cr_rate = rate.cache_read
+    let cw_rate = rate.cache_write
+    if allow_tiers && !rate.tiers.is_empty() {
+        let prompt_total = uncached_input + cache_read + cache_write
+        for i in 0..rate.tiers.len() {
+            if prompt_total > rate.tiers[i].input_tokens_above {
+                in_rate = rate.tiers[i].input
+                out_rate = rate.tiers[i].output
+                cr_rate = rate.tiers[i].cache_read
+                cw_rate = rate.tiers[i].cache_write
+            }
+        }
+    }
+    (uncached_input * in_rate + cache_read * cr_rate + cache_write * cw_rate + output * out_rate) / 1_000_000.0
+}

@@ -1,0 +1,184 @@
+namespace agent_breakdown_blood_tui
+
+priv fn oc_val_str(v: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    match val {
+        bsqlite.OwnedVal.Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed => return .None }
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+priv fn oc_val_i64(v: Option<view bsqlite.OwnedVal>) -> Option<i64> {
+    let .Some(val) = v else { return .None }
+    match val {
+        bsqlite.OwnedVal.Int(n) => .Some(n)
+        bsqlite.OwnedVal.Real(f) => if std.f64.is_finite(f) { .Some(f.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv struct OpenCodeAccum {
+    pub start_day_num: i64
+    pub models_used: Vec<str> = []
+    pub days: Vec<DayActivity> = []
+}
+
+pub fn parse_opencode_harness(
+    home: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    start_cutoff_day: i64,
+) -> (bool, Vec<SessionData>) needs { std.sys.Fs } {
+    let traces = std.path.join(home, "traces")
+    let db_paths: [str; 2] = [
+        "${home}/.local/share/opencode/opencode.db",
+        "${traces}/opencode/opencode.sqlite",
+    ]
+    let sessions_by_id: Map<str, OpenCodeAccum> = Map.new()
+    let seen_msg_ids: Set<str> = Set.new()
+    let all_ok = true
+
+    for d in 0..2u64 {
+        let db_path = db_paths[d]
+        let (ex_ok, ex) = fs_exists_checked(db_path)
+        if !ex_ok {
+            all_ok = false
+            continue
+        }
+        if !ex { continue }
+        let ok = try {
+            let db = bsqlite.Database.open(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            let srows = db.query_params("SELECT id, time_created FROM session", [])?
+            for r in 0..srows.len() {
+                let .Some(sid) = oc_val_str(srows.cell(r, 0)) else { continue }
+                let .Some(tc) = oc_val_i64(srows.cell(r, 1)) else { continue }
+                if !sessions_by_id.contains_str(sid) {
+                    sessions_by_id.insert(sid, OpenCodeAccum {
+                        start_day_num: ms_to_local_day_num(tz, tc),
+                    })
+                }
+            }
+
+            let mrows = db.query_params("SELECT id, session_id, time_created, data FROM message", [])?
+            for r in 0..mrows.len() {
+                let .Some(mid) = oc_val_str(mrows.cell(r, 0)) else { continue }
+                if !seen_msg_ids.insert(mid) { continue }
+                let .Some(sid) = oc_val_str(mrows.cell(r, 1)) else { continue }
+                let msg_ms_opt = oc_val_i64(mrows.cell(r, 2))
+                let .Some(data_str) = oc_val_str(mrows.cell(r, 3)) else { continue }
+
+                if !sessions_by_id.contains_str(sid) {
+                    let .Some(tc) = msg_ms_opt else { continue }
+                    sessions_by_id.insert(sid.clone(), OpenCodeAccum {
+                        start_day_num: ms_to_local_day_num(tz, tc),
+                    })
+                }
+
+                let .Some(obj) = parse_strict_json_object(data_str) else { continue }
+                let cur = obj
+
+                let provider_id: Option<str> = .None
+                let model_id: Option<str> = .None
+                let in_tok: f64 = 0.0
+                let out_tok: f64 = 0.0
+                let cr_tok: f64 = 0.0
+                let cw_tok: f64 = 0.0
+                let tok_total: f64 = 0.0
+                let recorded_cost: f64 = 0.0
+
+                while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+                    if json_key_eq(f.key_raw, "providerID") {
+                        provider_id = cursor_opt_str(f.value)
+                    } else if json_key_eq(f.key_raw, "modelID") {
+                        model_id = cursor_opt_str(f.value)
+                    } else if json_key_eq(f.key_raw, "cost") {
+                        recorded_cost = cursor_positive_num(f.value)
+                    } else if json_key_eq(f.key_raw, "tokens") {
+                        let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+                        if tk is .Object {
+                            let tc = f.value
+                            let out_part: f64 = 0.0
+                            let reason_part: f64 = 0.0
+                            let tot_part: f64 = 0.0
+                            while (tc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(tf) {
+                                if json_key_eq(tf.key_raw, "input") {
+                                    in_tok = cursor_positive_num(tf.value)
+                                } else if json_key_eq(tf.key_raw, "output") {
+                                    out_part = cursor_positive_num(tf.value)
+                                } else if json_key_eq(tf.key_raw, "reasoning") {
+                                    reason_part = cursor_positive_num(tf.value)
+                                } else if json_key_eq(tf.key_raw, "total") {
+                                    tot_part = cursor_positive_num(tf.value)
+                                } else if json_key_eq(tf.key_raw, "cache") {
+                                    let ck = tf.value.kind() catch { std.json.Bad { .. } => .Null }
+                                    if ck is .Object {
+                                        let cc = tf.value
+                                        while (cc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(cf) {
+                                            if json_key_eq(cf.key_raw, "read") {
+                                                cr_tok = cursor_positive_num(cf.value)
+                                            } else if json_key_eq(cf.key_raw, "write") {
+                                                cw_tok = cursor_positive_num(cf.value)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out_tok = out_part + reason_part
+                            tok_total = if tot_part > 0.0 { tot_part } else { in_tok + out_tok + cr_tok + cw_tok }
+                        }
+                    }
+                }
+
+                let prov = match provider_id { .Some(s) if !s.is_empty() => s, _ => "opencode" }
+                let mdl = match model_id { .Some(s) if !s.is_empty() => s, _ => "unknown" }
+                let mk = model_key_from_parts(.Some(prov), .Some(mdl)) ?? "opencode/unknown"
+                let cost = if recorded_cost > 0.0 {
+                    recorded_cost
+                } else if tok_total > 0.0 {
+                    estimate_api_cost(pricing, mk, in_tok, cr_tok, cw_tok, out_tok, true)
+                } else {
+                    0.0
+                }
+                let tok_u: u64 = if tok_total > 0.0 { std.f64.round(tok_total).to_u64() } else { 0 }
+
+                let idx = sessions_by_id.index_of_str(sid) catch { std.NotFound => continue }
+                let vals = sessions_by_id.values_view_mut()
+                let dnum = match msg_ms_opt {
+                    .Some(ms) => ms_to_local_day_num(tz, ms)
+                    .None => vals[idx].start_day_num
+                }
+                session_add_model_used(mut vals[idx].models_used, mk)
+                session_add_activity(mut vals[idx].days, dnum, mk, 1, tok_u, cost)
+            }
+            true
+        } catch {
+            _ => false
+        }
+        if !ok { all_ok = false }
+    }
+
+    let out: Vec<SessionData> = []
+    let vals = sessions_by_id.values_view()
+    for i in 0..vals.len {
+        if vals[i].days.is_empty() { continue }
+        let latest_day = vals[i].days[0].day_num
+        for j in 1..vals[i].days.len() {
+            if vals[i].days[j].day_num > latest_day {
+                latest_day = vals[i].days[j].day_num
+            }
+        }
+        if latest_day < start_cutoff_day { continue }
+        out.push(SessionData {
+            harness: "opencode",
+            start_day_num: vals[i].start_day_num,
+            models_used: vals[i].models_used.clone(),
+            days: vals[i].days.clone(),
+        })
+    }
+    (all_ok, move out)
+}

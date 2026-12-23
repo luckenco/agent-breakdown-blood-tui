@@ -1,0 +1,234 @@
+namespace agent_breakdown_blood_tui
+
+pub const CACHE_VERSION: u64 = 4
+
+@derive(Eq, std.Json)
+pub struct CachedFileKey {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+}
+
+@derive(std.Json)
+pub struct CachedSessionFile {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+    pub valid: bool
+    pub session: SessionData
+}
+
+@derive(std.Json)
+pub struct CachedClaudeFile {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+    pub parsed: ClaudeParsedFile
+}
+
+@derive(std.Json)
+pub struct CachedRolloutSplit {
+    pub path: str
+    pub mtime_ns: i64
+    pub size: u64
+    pub split: CodexTokenSplit
+}
+
+@derive(std.Json)
+pub struct CachedPromptList {
+    pub session_id: str
+    pub times: Vec<i64>
+}
+
+@derive(std.Json)
+pub struct DiskCachePayload {
+    pub version: u64 = CACHE_VERSION
+    pub tz_sig: str = ""
+    pub pricing_sig: str = ""
+    pub session_files: Vec<CachedSessionFile> = []
+    pub claude_files: Vec<CachedClaudeFile> = []
+    pub rollout_splits: Vec<CachedRolloutSplit> = []
+    pub codex_db_deps: Vec<CachedFileKey> = []
+    pub codex_threads: Vec<CodexThreadRec> = []
+    pub codex_hist_deps: Vec<CachedFileKey> = []
+    pub codex_prompts: Vec<CachedPromptList> = []
+    pub opencode_deps: Vec<CachedFileKey> = []
+    pub opencode_sessions: Vec<SessionData> = []
+    pub pi_deps: Vec<CachedFileKey> = []
+    pub pi_sessions: Vec<SessionData> = []
+    pub omp_deps: Vec<CachedFileKey> = []
+    pub omp_sessions: Vec<SessionData> = []
+}
+
+pub struct CacheIndex {
+    pub tz_sig: str
+    pub pricing_sig: str
+    pub session_files: Map<str, CachedSessionFile>
+    pub claude_files: Map<str, CachedClaudeFile>
+    pub rollout_splits: Map<str, CachedRolloutSplit>
+    pub codex_db_deps: Vec<CachedFileKey>
+    pub codex_threads: Vec<CodexThreadRec>
+    pub codex_hist_deps: Vec<CachedFileKey>
+    pub codex_prompts: Vec<CachedPromptList>
+    pub opencode_deps: Vec<CachedFileKey>
+    pub opencode_sessions: Vec<SessionData>
+    pub pi_deps: Vec<CachedFileKey>
+    pub pi_sessions: Vec<SessionData>
+    pub omp_deps: Vec<CachedFileKey>
+    pub omp_sessions: Vec<SessionData>
+    pub dirty: bool = false
+}
+
+pub fn empty_cache_index(tz_sig: str, pricing_sig: str) -> CacheIndex {
+    CacheIndex {
+        tz_sig: tz_sig.clone(),
+        pricing_sig: pricing_sig.clone(),
+        session_files: Map.new(),
+        claude_files: Map.new(),
+        rollout_splits: Map.new(),
+        codex_db_deps: [],
+        codex_threads: [],
+        codex_hist_deps: [],
+        codex_prompts: [],
+        opencode_deps: [],
+        opencode_sessions: [],
+        pi_deps: [],
+        pi_sessions: [],
+        omp_deps: [],
+        omp_sessions: [],
+        dirty: false,
+    }
+}
+
+pub fn cache_file_path(home: str) -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) if !v.is_empty() => v
+        _ => std.path.join(home, ".cache")
+    }
+    "${base}/agent-breakdown-blood-tui/cache-v1.json"
+}
+
+/// Stat every path in `paths`, returning `(all_ok, keys)`.
+/// Genuine `NotFound`/`NotDir` omits the path cleanly with `all_ok = true`; any other I/O error
+/// sets `all_ok = false` so callers never cache an incomplete dependency stamp as absent.
+pub fn stat_file_keys(paths: [str]) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
+    let out: Vec<CachedFileKey> = []
+    let all_ok = true
+    for i in 0..paths.len {
+        let p = paths[i]
+        let (ok, st_opt) = stat_checked(p)
+        if !ok {
+            all_ok = false
+            continue
+        }
+        let .Some(st) = st_opt else { continue }
+        out.push(CachedFileKey {
+            path: p.clone(),
+            mtime_ns: st.modified.ns,
+            size: st.len,
+        })
+    }
+    (all_ok, move out)
+}
+
+pub fn file_keys_match(a: [CachedFileKey], b: [CachedFileKey]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn validate_cache_header_fields(bytes: [u8]) -> bool {
+    let .Some(obj) = parse_strict_json_object(bytes) else { return false }
+    let has_ver = false
+    let has_tz = false
+    let has_pr = false
+    let cur = obj
+    while (cur.next_field() catch { std.json.Bad { .. } => return false }) is .Some(f) {
+        if json_key_eq(f.key_raw, "version") { has_ver = true }
+        else if json_key_eq(f.key_raw, "tz_sig") { has_tz = true }
+        else if json_key_eq(f.key_raw, "pricing_sig") { has_pr = true }
+    }
+    has_ver && has_tz && has_pr
+}
+
+pub fn load_cache_index(
+    cache_path: str,
+    tz_sig: str,
+    pricing_sig: str,
+) -> CacheIndex needs { std.sys.Fs } {
+    let empty = empty_cache_index(tz_sig, pricing_sig)
+    if !fs_exists(cache_path) { return empty }
+    let raw = std.sys.Fs.read_regular_bounded(cache_path, 134_217_728) catch { std.sys.IoError { .. } => return empty }
+    if !validate_cache_header_fields(raw.view_of()) { return empty }
+    let payload = std.json.decode_bytes<DiskCachePayload>(raw.view_of()) catch {
+        std.json.Bad { .. } => return empty
+    }
+    if payload.version != CACHE_VERSION || payload.tz_sig != tz_sig || payload.pricing_sig != pricing_sig {
+        return empty
+    }
+
+    let sf: Map<str, CachedSessionFile> = Map.with_capacity(payload.session_files.len())
+    for i in 0..payload.session_files.len() {
+        let item = payload.session_files[i].clone()
+        sf.insert(item.path.clone(), item)
+    }
+    let cf: Map<str, CachedClaudeFile> = Map.with_capacity(payload.claude_files.len())
+    for i in 0..payload.claude_files.len() {
+        let item = payload.claude_files[i].clone()
+        cf.insert(item.path.clone(), item)
+    }
+    let rs: Map<str, CachedRolloutSplit> = Map.with_capacity(payload.rollout_splits.len())
+    for i in 0..payload.rollout_splits.len() {
+        let item = payload.rollout_splits[i].clone()
+        rs.insert(item.path.clone(), item)
+    }
+
+    CacheIndex {
+        tz_sig: tz_sig.clone(),
+        pricing_sig: pricing_sig.clone(),
+        session_files: move sf,
+        claude_files: move cf,
+        rollout_splits: move rs,
+        codex_db_deps: payload.codex_db_deps,
+        codex_threads: payload.codex_threads,
+        codex_hist_deps: payload.codex_hist_deps,
+        codex_prompts: payload.codex_prompts,
+        opencode_deps: payload.opencode_deps,
+        opencode_sessions: payload.opencode_sessions,
+        pi_deps: payload.pi_deps,
+        pi_sessions: payload.pi_sessions,
+        omp_deps: payload.omp_deps,
+        omp_sessions: payload.omp_sessions,
+        dirty: false,
+    }
+}
+
+pub fn save_cache_index(cache_path: str, idx: CacheIndex) needs { std.sys.Fs } {
+    if !idx.dirty { return }
+    let payload = DiskCachePayload {
+        version: CACHE_VERSION,
+        tz_sig: idx.tz_sig.clone(),
+        pricing_sig: idx.pricing_sig.clone(),
+        session_files: idx.session_files.values(),
+        claude_files: idx.claude_files.values(),
+        rollout_splits: idx.rollout_splits.values(),
+        codex_db_deps: idx.codex_db_deps.clone(),
+        codex_threads: idx.codex_threads.clone(),
+        codex_hist_deps: idx.codex_hist_deps.clone(),
+        codex_prompts: idx.codex_prompts.clone(),
+        opencode_deps: idx.opencode_deps.clone(),
+        opencode_sessions: idx.opencode_sessions.clone(),
+        pi_deps: idx.pi_deps.clone(),
+        pi_sessions: idx.pi_sessions.clone(),
+        omp_deps: idx.omp_deps.clone(),
+        omp_sessions: idx.omp_sessions.clone(),
+    }
+    let encoded = std.json.encode(payload)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { std.NotFound => .None }
+    if parent_opt is .Some(dir) {
+        let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+    }
+    let _ = std.sys.Fs.write_atomic(cache_path, encoded) catch { std.sys.IoError { .. } => {} }
+}

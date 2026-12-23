@@ -1,0 +1,647 @@
+namespace agent_breakdown_blood_tui
+
+@derive(Copy)
+priv struct PiUsageInfo {
+    pub has_usage: bool = false
+    pub total_tokens: f64 = 0.0
+    pub inp: f64 = 0.0
+    pub out: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+    pub recorded_cost: f64 = 0.0
+}
+
+priv fn parse_pi_usage(c: std.json.Cursor) -> PiUsageInfo {
+    let info = PiUsageInfo {}
+    let k = c.kind() catch { std.json.Bad { .. } => return info }
+    if !(k is .Object) { return info }
+    info.has_usage = true
+
+    let tot_total_tokens: f64 = 0.0
+    let tot_total_tokens_sn: f64 = 0.0
+    let tot_tokens_num: f64 = 0.0
+    let tot_token_count: f64 = 0.0
+    let tot_token_count_sn: f64 = 0.0
+    let tot_tokens_obj_total: f64 = 0.0
+    let tot_tokens_obj_tt: f64 = 0.0
+    let tot_tokens_obj_tt_sn: f64 = 0.0
+
+    let in_input: f64 = 0.0
+    let in_pt: f64 = 0.0
+    let in_pt_sn: f64 = 0.0
+    let in_it: f64 = 0.0
+    let in_it_sn: f64 = 0.0
+
+    let out_output: f64 = 0.0
+    let out_ct: f64 = 0.0
+    let out_ct_sn: f64 = 0.0
+    let out_ot: f64 = 0.0
+    let out_ot_sn: f64 = 0.0
+
+    let cost_direct: f64 = 0.0
+    let cost_obj_total: f64 = 0.0
+
+    let cur = c
+    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "totalTokens") {
+            tot_total_tokens = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "total_tokens") {
+            tot_total_tokens_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "tokens") {
+            let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if tk is .Object {
+                let tc = f.value
+                while (tc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(tf) {
+                    if json_key_eq(tf.key_raw, "total") {
+                        tot_tokens_obj_total = cursor_positive_num(tf.value)
+                    } else if json_key_eq(tf.key_raw, "totalTokens") {
+                        tot_tokens_obj_tt = cursor_positive_num(tf.value)
+                    } else if json_key_eq(tf.key_raw, "total_tokens") {
+                        tot_tokens_obj_tt_sn = cursor_positive_num(tf.value)
+                    }
+                }
+            } else {
+                tot_tokens_num = cursor_positive_num(f.value)
+            }
+        } else if json_key_eq(f.key_raw, "tokenCount") {
+            tot_token_count = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "token_count") {
+            tot_token_count_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "input") {
+            in_input = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "promptTokens") {
+            in_pt = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "prompt_tokens") {
+            in_pt_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "inputTokens") {
+            in_it = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "input_tokens") {
+            in_it_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "output") {
+            out_output = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "completionTokens") {
+            out_ct = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "completion_tokens") {
+            out_ct_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "outputTokens") {
+            out_ot = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "output_tokens") {
+            out_ot_sn = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "cacheRead") {
+            info.cache_read = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "cacheWrite") {
+            info.cache_write = cursor_positive_num(f.value)
+        } else if json_key_eq(f.key_raw, "cost") {
+            let ck = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if ck is .Object {
+                let cc = f.value
+                while (cc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(cf) {
+                    if json_key_eq(cf.key_raw, "total") {
+                        cost_obj_total = cursor_positive_num(cf.value)
+                    }
+                }
+            } else {
+                cost_direct = cursor_positive_num(f.value)
+            }
+        }
+    }
+
+    info.inp = first_pos5(in_input, in_pt, in_pt_sn, in_it, in_it_sn)
+    info.out = first_pos5(out_output, out_ct, out_ct_sn, out_ot, out_ot_sn)
+    info.recorded_cost = if cost_direct > 0.0 { cost_direct } else { cost_obj_total }
+
+    let tot = first_pos8(
+        tot_total_tokens, tot_total_tokens_sn, tot_tokens_num, tot_token_count,
+        tot_token_count_sn, tot_tokens_obj_total, tot_tokens_obj_tt, tot_tokens_obj_tt_sn,
+    )
+    info.total_tokens = if tot > 0.0 { tot } else { info.inp + info.out + info.cache_read + info.cache_write }
+    info
+}
+
+priv fn first_pos5(a: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    if a > 0.0 { return a }
+    if b > 0.0 { return b }
+    if c > 0.0 { return c }
+    if d > 0.0 { return d }
+    if e > 0.0 { return e }
+    0.0
+}
+
+priv fn first_pos8(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) -> f64 {
+    if a > 0.0 { return a }
+    if b > 0.0 { return b }
+    if c > 0.0 { return c }
+    if d > 0.0 { return d }
+    if e > 0.0 { return e }
+    if f > 0.0 { return f }
+    if g > 0.0 { return g }
+    if h > 0.0 { return h }
+    0.0
+}
+
+priv fn pi_usage_cost(pricing: PricingCatalog, u: PiUsageInfo, model_key: str) -> f64 {
+    if !u.has_usage { return 0.0 }
+    if u.recorded_cost > 0.0 { return u.recorded_cost }
+    if u.inp + u.out + u.cache_read + u.cache_write <= 0.0 { return 0.0 }
+    estimate_api_cost(pricing, model_key, u.inp, u.cache_read, u.cache_write, u.out, true)
+}
+
+priv fn pi_usage_tokens(u: PiUsageInfo) -> u64 {
+    if !u.has_usage || !(u.total_tokens > 0.0) || !std.f64.is_finite(u.total_tokens) { return 0 }
+    let r = std.f64.round(u.total_tokens)
+    if r >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else { r.to_u64() }
+}
+
+priv struct PiObjFields {
+    pub entry_type: Option<str> = .None
+    pub id_str: Option<str> = .None
+    pub ts_str: Option<str> = .None
+    pub ts_ms: Option<i64> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub model_id: Option<str> = .None
+    pub usage: PiUsageInfo = PiUsageInfo {}
+    pub msg_role: Option<str> = .None
+    pub msg_tool_name: Option<str> = .None
+    pub msg_ts_ms: Option<i64> = .None
+    pub msg_provider: Option<str> = .None
+    pub msg_model: Option<str> = .None
+    pub msg_model_id: Option<str> = .None
+    pub msg_usage: PiUsageInfo = PiUsageInfo {}
+    pub has_details: bool = false
+}
+
+priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> PiObjFields {
+    let out = PiObjFields {}
+    let k = c.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Object) { return out }
+    let cur = c
+    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "type") {
+            out.entry_type = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "id") {
+            out.id_str = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "timestamp") {
+            out.ts_str = cursor_opt_str(f.value)
+            out.ts_ms = cursor_timestamp_ms(f.value, tz)
+        } else if json_key_eq(f.key_raw, "provider") {
+            out.provider = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "model") {
+            out.model = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "modelId") {
+            out.model_id = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "usage") {
+            out.usage = parse_pi_usage(f.value)
+        } else if json_key_eq(f.key_raw, "message") {
+            let mk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if mk is .Object {
+                let mc = f.value
+                while (mc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(mf) {
+                    if json_key_eq(mf.key_raw, "role") {
+                        out.msg_role = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "toolName") {
+                        out.msg_tool_name = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "timestamp") {
+                        out.msg_ts_ms = cursor_timestamp_ms(mf.value, tz)
+                    } else if json_key_eq(mf.key_raw, "provider") {
+                        out.msg_provider = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "model") {
+                        out.msg_model = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "modelId") {
+                        out.msg_model_id = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "usage") {
+                        out.msg_usage = parse_pi_usage(mf.value)
+                    } else if json_key_eq(mf.key_raw, "details") {
+                        let dk = mf.value.kind() catch { std.json.Bad { .. } => .Null }
+                        if dk is .Object {
+                            out.has_details = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn effective_provider(f: PiObjFields) -> Option<str> {
+    if f.provider is .Some(p) { return .Some(p.clone()) }
+    f.msg_provider.clone()
+}
+
+priv fn effective_model(f: PiObjFields) -> Option<str> {
+    if f.model is .Some(m) { return .Some(m.clone()) }
+    f.msg_model.clone()
+}
+
+priv fn effective_model_id(f: PiObjFields) -> Option<str> {
+    if f.model_id is .Some(m) { return .Some(m.clone()) }
+    f.msg_model_id.clone()
+}
+
+priv fn effective_usage(f: PiObjFields) -> PiUsageInfo {
+    if f.usage.has_usage { return f.usage }
+    f.msg_usage
+}
+
+priv fn effective_entry_ms(f: PiObjFields, fallback: Option<i64>) -> Option<i64> {
+    if f.msg_ts_ms is .Some(ms) { return .Some(ms) }
+    if f.ts_ms is .Some(ms) { return .Some(ms) }
+    fallback
+}
+
+priv fn opt_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(_) { return a.clone() }
+    b.clone()
+}
+
+/// Per-entry activity record extracted from one line of a Pi/OMP file, preserving `ident`
+/// so cross-file deduplication (`seenEntries` in JS) can run after parallel per-file parsing.
+pub struct PiEntryEvent {
+    pub ident: Option<str> = .None
+    pub metrics: Vec<(i64, str, u64, u64, f64)> = []
+    pub models: Vec<str> = []
+}
+
+pub struct PiParsedFile {
+    pub valid: bool = false
+    pub harness: str = ""
+    pub start_day_num: i64 = 0
+    pub model_change_models: Vec<str> = []
+    pub events: Vec<PiEntryEvent> = []
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    for i in 0..xs.len() {
+        if xs[i] == s { return }
+    }
+    xs.push(s.clone())
+}
+
+priv fn record_pi_usage_ev(
+    f: PiObjFields,
+    harness: str,
+    fallback_model: Option<str>,
+    current_model: Option<str>,
+    fallback_ms: Option<i64>,
+    started_ms: Option<i64>,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    mut ev: PiEntryEvent,
+) -> (u64, f64) {
+    let u = effective_usage(f)
+    if !u.has_usage { return (0, 0.0) }
+    let prov = effective_provider(f)
+    let mdl = opt_or(effective_model(f), effective_model_id(f))
+    let mk = match model_key_from_parts(prov, mdl) {
+        .Some(k) => k
+        .None => match opt_or(fallback_model, current_model) {
+            .Some(k) => k
+            .None => "${harness}/unknown"
+        }
+    }
+    push_unique_str(mut ev.models, mk)
+    let tok = pi_usage_tokens(u)
+    let cost = pi_usage_cost(pricing, u, mk)
+    let eff_ms = effective_entry_ms(f, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
+    if eff_ms is .Some(ms) {
+        let day_num = ms_to_local_day_num(tz, ms)
+        ev.metrics.push((day_num, mk, 0, tok, cost))
+    }
+    (tok, cost)
+}
+
+priv fn record_pi_message_ev(
+    f: PiObjFields,
+    harness: str,
+    fallback_model: Option<str>,
+    current_model: Option<str>,
+    include_usage: bool,
+    fallback_ms: Option<i64>,
+    started_ms: Option<i64>,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    mut ev: PiEntryEvent,
+) -> (u64, f64) {
+    let prov = effective_provider(f)
+    let mk1 = model_key_from_parts(prov, effective_model(f))
+    let mk2 = model_key_from_parts(prov, effective_model_id(f))
+    let mk = match opt_or(mk1, mk2) {
+        .Some(k) => k
+        .None => match opt_or(fallback_model, current_model) {
+            .Some(k) => k
+            .None => "${harness}/unknown"
+        }
+    }
+    push_unique_str(mut ev.models, mk)
+    let u = effective_usage(f)
+    let tok: u64 = if include_usage { pi_usage_tokens(u) } else { 0 }
+    let cost: f64 = if include_usage { pi_usage_cost(pricing, u, mk) } else { 0.0 }
+    let eff_ms = effective_entry_ms(f, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
+    if eff_ms is .Some(ms) {
+        let day_num = ms_to_local_day_num(tz, ms)
+        ev.metrics.push((day_num, mk, 1, tok, cost))
+    }
+    (tok, cost)
+}
+
+priv fn process_pi_line(
+    line: [u8],
+    harness: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    mut started_ms: Option<i64>,
+    mut current_model: Option<str>,
+    mut model_change_models: Vec<str>,
+    mut events: Vec<PiEntryEvent>,
+) {
+    let .Some(obj) = parse_strict_json_object(line) else { return }
+    let f = parse_pi_obj_fields(obj, tz)
+
+    if started_ms is .None {
+        if f.entry_type is .Some(t) && t == "session" {
+            if f.ts_str is .Some(ts) {
+                if parse_iso_to_ms_in_tz(ts, tz) is .Some(ms) {
+                    started_ms = .Some(ms)
+                }
+            }
+            return
+        }
+    } else if f.entry_type is .Some(t) && t == "session" {
+        return
+    }
+
+    if f.entry_type is .Some(t) && t == "model_change" {
+        if model_key_from_parts(f.provider, f.model_id) is .Some(mk) {
+            current_model = .Some(mk.clone())
+            push_unique_str(mut model_change_models, mk)
+        }
+        return
+    }
+
+    let ident: Option<str> = if f.id_str is .Some(id) && f.ts_str is .Some(ts) {
+        .Some("${harness}:${id}/${ts}")
+    } else {
+        .None
+    }
+
+    let ev = PiEntryEvent { ident }
+    let is_msg_type = match f.entry_type {
+        .Some(t) => t == "message"
+        .None => false
+    }
+    if !is_msg_type {
+        let _ = record_pi_usage_ev(
+            f, harness, .None, current_model, .None, started_ms, tz, pricing, mut ev,
+        )
+        if !ev.models.is_empty() || !ev.metrics.is_empty() || ev.ident is .Some(_) {
+            events.push(move ev)
+        }
+        return
+    }
+
+    let is_subagent = f.has_details
+        && (match f.msg_role { .Some(r) => r == "toolResult", .None => false })
+        && (match f.msg_tool_name { .Some(tn) => tn == "subagent", .None => false })
+
+    if !is_subagent {
+        let _ = record_pi_message_ev(
+            f, harness, .None, current_model, true, .None, started_ms, tz, pricing, mut ev,
+        )
+        events.push(move ev)
+        return
+    }
+
+    let _ = record_pi_message_ev(
+        f, harness, .None, current_model, false, .None, started_ms, tz, pricing, mut ev,
+    )
+    let fallback_ms = effective_entry_ms(f, started_ms)
+    let child_tokens: u64 = 0
+    let child_cost: f64 = 0.0
+
+    if f.has_details {
+        let dc_opt: Option<std.json.Cursor> = try {
+            let mc_sub = obj.field("message")?
+            .Some(mc_sub.field("details")?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if dc_opt is .Some(dc_init) {
+            let dc = dc_init
+            while (dc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(df) {
+                if !json_key_eq(df.key_raw, "results") { continue }
+                let rk = df.value.kind() catch { std.json.Bad { .. } => .Null }
+                if !(rk is .Array) { continue }
+                let rarr = df.value
+                while (rarr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(child_c) {
+                    let ck = child_c.kind() catch { std.json.Bad { .. } => .Null }
+                    if !(ck is .Object) { continue }
+                    let cf = parse_pi_obj_fields(child_c, tz)
+                    let cmk = match model_key_from_parts(effective_provider(cf), opt_or(effective_model(cf), effective_model_id(cf))) {
+                        .Some(k) => k
+                        .None => "subagent/unknown"
+                    }
+                    let detailed_tok: u64 = 0
+                    let detailed_cost: f64 = 0.0
+
+                    let cc2 = child_c
+                    while (cc2.next_field() catch { std.json.Bad { .. } => .None }) is .Some(chf) {
+                        if json_key_eq(chf.key_raw, "messages") {
+                            let mk_k = chf.value.kind() catch { std.json.Bad { .. } => .Null }
+                            if mk_k is .Array {
+                                let marr = chf.value
+                                while (marr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cm_c) {
+                                    let cmk_kind = cm_c.kind() catch { std.json.Bad { .. } => .Null }
+                                    if !(cmk_kind is .Object) { continue }
+                                    let cmf = parse_pi_obj_fields(cm_c, tz)
+                                    let _ = record_pi_message_ev(
+                                        cmf, harness, .Some(cmk.clone()), current_model, true,
+                                        fallback_ms, started_ms, tz, pricing, mut ev,
+                                    )
+                                    let cu = effective_usage(cmf)
+                                    detailed_tok = sat_add_u64(detailed_tok, pi_usage_tokens(cu))
+                                    detailed_cost = add_finite_cost(detailed_cost, pi_usage_cost(pricing, cu, cmk))
+                                }
+                            }
+                        } else if json_key_eq(chf.key_raw, "usageEntries") {
+                            let uk_k = chf.value.kind() catch { std.json.Bad { .. } => .Null }
+                            if uk_k is .Array {
+                                let uarr = chf.value
+                                while (uarr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cu_c) {
+                                    let cuk_kind = cu_c.kind() catch { std.json.Bad { .. } => .Null }
+                                    if !(cuk_kind is .Object) { continue }
+                                    let cuf = parse_pi_obj_fields(cu_c, tz)
+                                    let _ = record_pi_usage_ev(
+                                        cuf, harness, .Some(cmk.clone()), current_model,
+                                        fallback_ms, started_ms, tz, pricing, mut ev,
+                                    )
+                                    let cu = effective_usage(cuf)
+                                    detailed_tok = sat_add_u64(detailed_tok, pi_usage_tokens(cu))
+                                    detailed_cost = add_finite_cost(detailed_cost, pi_usage_cost(pricing, cu, cmk))
+                                }
+                            }
+                        }
+                    }
+
+                    let child_u = effective_usage(cf)
+                    let cu_tok = pi_usage_tokens(child_u)
+                    let cu_cost = pi_usage_cost(pricing, child_u, cmk)
+                    let miss_tok: u64 = if cu_tok > detailed_tok { cu_tok - detailed_tok } else { 0 }
+                    let miss_cost: f64 = if cu_cost > detailed_cost { cu_cost - detailed_cost } else { 0.0 }
+                    if miss_tok > 0 || miss_cost > 1e-12 {
+                        push_unique_str(mut ev.models, cmk)
+                        let c_ms = effective_entry_ms(cf, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
+                        if c_ms is .Some(ms) {
+                            let dnum = ms_to_local_day_num(tz, ms)
+                            ev.metrics.push((dnum, cmk, 0, miss_tok, miss_cost))
+                        }
+                    }
+                    child_tokens = sat_add_u64(child_tokens, sat_add_u64(detailed_tok, miss_tok))
+                    child_cost = add_finite_cost(child_cost, add_finite_cost(detailed_cost, miss_cost))
+                }
+            }
+        }
+    }
+
+    let agg_u = effective_usage(f)
+    let agg_tok = pi_usage_tokens(agg_u)
+    let cur_mk = match current_model { .Some(k) => k.clone(), .None => "" }
+    let agg_cost = pi_usage_cost(pricing, agg_u, cur_mk)
+    let miss_tok: u64 = if agg_tok > child_tokens { agg_tok - child_tokens } else { 0 }
+    let miss_cost: f64 = if agg_cost > child_cost { agg_cost - child_cost } else { 0.0 }
+    if miss_tok > 0 || miss_cost > 1e-12 {
+        push_unique_str(mut ev.models, "subagent/unknown")
+        let a_ms = effective_entry_ms(f, started_ms)
+        if a_ms is .Some(ms) {
+            let dnum = ms_to_local_day_num(tz, ms)
+            ev.metrics.push((dnum, "subagent/unknown", 0, miss_tok, miss_cost))
+        }
+    }
+    events.push(move ev)
+}
+
+/// Stream-parse one Pi/OMP file into `(ok, PiParsedFile)` with bounded memory and entry identities intact.
+/// Returns `(false, ...)` on read/zstd failure so callers never cache transient I/O errors.
+pub fn parse_pi_file_events(
+    harness: str,
+    file_path: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> (bool, PiParsedFile) needs { std.sys.Fs } {
+    let started_ms: Option<i64> = parse_pi_filename_ms(path_basename(file_path))
+    let current_model: Option<str> = .None
+    let model_change_models: Vec<str> = []
+    let events: Vec<PiEntryEvent> = []
+
+    let ok = for_each_line_file(file_path) { line =>
+        process_pi_line(
+            line, harness, tz, pricing,
+            mut started_ms, mut current_model, mut model_change_models, mut events,
+        )
+    }
+    if !ok { return (false, PiParsedFile {}) }
+
+    let .Some(s_ms) = started_ms else {
+        return (true, PiParsedFile {
+            valid: false,
+            harness: harness.clone(),
+            start_day_num: 0,
+            model_change_models: [],
+            events: move events,
+        })
+    }
+    (true, PiParsedFile {
+        valid: true,
+        harness: harness.clone(),
+        start_day_num: ms_to_local_day_num(tz, s_ms),
+        model_change_models: move model_change_models,
+        events: move events,
+    })
+}
+
+pub fn parse_pi_bytes_events(
+    harness: str,
+    basename: str,
+    data: [u8],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> PiParsedFile {
+    let started_ms: Option<i64> = parse_pi_filename_ms(basename)
+    let current_model: Option<str> = .None
+    let model_change_models: Vec<str> = []
+    let events: Vec<PiEntryEvent> = []
+
+    let pos: u64 = 0
+    while next_nonempty_line(data, mut pos) is .Some(span) {
+        process_pi_line(
+            data[span.start..span.end], harness, tz, pricing,
+            mut started_ms, mut current_model, mut model_change_models, mut events,
+        )
+    }
+
+    let .Some(s_ms) = started_ms else {
+        return PiParsedFile {
+            valid: false,
+            harness: harness.clone(),
+            start_day_num: 0,
+            model_change_models: [],
+            events: move events,
+        }
+    }
+    PiParsedFile {
+        valid: true,
+        harness: harness.clone(),
+        start_day_num: ms_to_local_day_num(tz, s_ms),
+        model_change_models: move model_change_models,
+        events: move events,
+    }
+}
+
+/// Merge parsed Pi/OMP files in order with exact cross-file `seen_entries` deduplication.
+pub fn merge_pi_parsed_files(files: [PiParsedFile]) -> Vec<SessionData> {
+    let seen_entries: Set<str> = Set.new()
+    let out: Vec<SessionData> = []
+
+    for i in 0..files.len {
+        let models_used: Vec<str> = []
+        let days: Vec<DayActivity> = []
+        for m in 0..files[i].model_change_models.len() {
+            session_add_model_used(mut models_used, files[i].model_change_models[m])
+        }
+        for e in 0..files[i].events.len() {
+            if files[i].events[e].ident is .Some(ident) {
+                if !seen_entries.insert(ident.clone()) { continue }
+            }
+            if !files[i].valid { continue }
+            for m in 0..files[i].events[e].models.len() {
+                session_add_model_used(mut models_used, files[i].events[e].models[m])
+            }
+            for k in 0..files[i].events[e].metrics.len() {
+                let (dnum, mk, msg_d, tok_d, cost_d) = files[i].events[e].metrics[k].clone()
+                session_add_activity(mut days, dnum, mk, msg_d, tok_d, cost_d)
+            }
+        }
+        if !files[i].valid { continue }
+        out.push(SessionData {
+            harness: files[i].harness.clone(),
+            start_day_num: files[i].start_day_num,
+            models_used: move models_used,
+            days: move days,
+        })
+    }
+    out
+}
+
+/// Convenience single-file parser (used by tests).
+pub fn parse_pi_bytes(
+    harness: str,
+    basename: str,
+    data: [u8],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> Option<SessionData> {
+    let pf = parse_pi_bytes_events(harness, basename, data, tz, pricing)
+    if !pf.valid { return .None }
+    let merged = merge_pi_parsed_files([pf])
+    if merged.is_empty() { .None } else { .Some(merged[0].clone()) }
+}

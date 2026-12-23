@@ -1,0 +1,294 @@
+namespace agent_breakdown_blood_tui
+
+@derive(std.Json)
+pub struct ClaudeAssistantRec {
+    pub msg_id: str
+    pub day_num: i64
+    pub model_key: str
+    pub tokens: u64
+    pub cost: f64
+}
+
+@derive(std.Json)
+pub struct ClaudeUserRec {
+    pub u_key: str
+    pub day_num: i64
+}
+
+/// Per-file parsed Claude session with dedup keys preserved so cross-file dedup matches JS 100%.
+@derive(std.Json)
+pub struct ClaudeParsedFile {
+    pub valid: bool = false
+    pub start_day_num: i64 = 0
+    pub fallback_model: str = "anthropic/claude"
+    pub assistants: Vec<ClaudeAssistantRec> = []
+    pub users: Vec<ClaudeUserRec> = []
+}
+
+priv fn is_claude_human_content(c: std.json.Cursor) -> bool {
+    let k = c.kind() catch { std.json.Bad { .. } => return false }
+    match k {
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => return false }
+            !s.trim().is_empty()
+        }
+        .Array => {
+            let arr = c
+            while (arr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(part) {
+                let pk = part.kind() catch { std.json.Bad { .. } => .Null }
+                if !(pk is .Object) { continue }
+                let pc = part
+                while (pc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(pf) {
+                    if json_key_eq(pf.key_raw, "type") {
+                        if cursor_opt_str(pf.value) is .Some(t) && t == "text" {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn process_claude_line(
+    line: [u8],
+    stem: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    mut started_ms: Option<i64>,
+    mut first_model: Option<str>,
+    mut assistant_by_id: Map<str, (Option<i64>, str, u64, f64)>,
+    mut user_recs: Vec<(str, Option<i64>)>,
+) {
+    let .Some(obj) = parse_strict_json_object(line) else { return }
+
+    let entry_type: Option<str> = .None
+    let is_meta = false
+    let uuid: Option<str> = .None
+    let ts_str: Option<str> = .None
+    let valid_ms: Option<i64> = .None
+    let has_message = false
+    let has_human_content = false
+    let msg_model: Option<str> = .None
+    let msg_id_opt: Option<str> = .None
+    let has_usage = false
+    let in_tok: f64 = 0.0
+    let cw_tok: f64 = 0.0
+    let cr_tok: f64 = 0.0
+    let out_tok: f64 = 0.0
+
+    let cur = obj
+    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+        if json_key_eq(f.key_raw, "type") {
+            entry_type = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "isMeta") {
+            is_meta = f.value.as_bool() catch { std.json.Bad { .. } => false }
+        } else if json_key_eq(f.key_raw, "uuid") {
+            uuid = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "timestamp") {
+            if cursor_opt_str(f.value) is .Some(s) {
+                valid_ms = parse_iso_to_ms_in_tz(s, tz)
+                ts_str = .Some(s)
+            }
+        } else if json_key_eq(f.key_raw, "message") {
+            let mk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if mk is .Object {
+                has_message = true
+                let mc = f.value
+                while (mc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(mf) {
+                    if json_key_eq(mf.key_raw, "content") {
+                        has_human_content = is_claude_human_content(mf.value)
+                    } else if json_key_eq(mf.key_raw, "model") {
+                        msg_model = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "id") {
+                        msg_id_opt = cursor_opt_str(mf.value)
+                    } else if json_key_eq(mf.key_raw, "usage") {
+                        let uk = mf.value.kind() catch { std.json.Bad { .. } => .Null }
+                        if uk is .Object {
+                            has_usage = true
+                            let uc = mf.value
+                            while (uc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(uf) {
+                                if json_key_eq(uf.key_raw, "input_tokens") {
+                                    in_tok = cursor_positive_num(uf.value)
+                                } else if json_key_eq(uf.key_raw, "cache_creation_input_tokens") {
+                                    cw_tok = cursor_positive_num(uf.value)
+                                } else if json_key_eq(uf.key_raw, "cache_read_input_tokens") {
+                                    cr_tok = cursor_positive_num(uf.value)
+                                } else if json_key_eq(uf.key_raw, "output_tokens") {
+                                    out_tok = cursor_positive_num(uf.value)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if valid_ms is .Some(ms) && started_ms is .None {
+        started_ms = .Some(ms)
+    }
+
+    if !has_message { return }
+    let is_user_type = match entry_type { .Some(t) => t == "user", .None => false }
+
+    if is_user_type && !is_meta && has_human_content {
+        let u_key = match uuid {
+            .Some(u) => u
+            .None => {
+                let ts_s = match ts_str { .Some(s) => s, .None => "" }
+                "${stem}:${ts_s}"
+            }
+        }
+        user_recs.push((u_key, valid_ms))
+        return
+    }
+
+    if !has_usage { return }
+    let raw_model = match msg_model { .Some(s) => s.trim(), .None => "" }
+    if raw_model.is_empty() || raw_model == "<synthetic>" { return }
+    let mk = match model_key_from_parts(.Some("anthropic"), .Some(raw_model)) {
+        .Some(k) => k
+        .None => "anthropic/claude"
+    }
+    if first_model is .None { first_model = .Some(mk.clone()) }
+    let tok_f = in_tok + cw_tok + cr_tok + out_tok
+    let tok_u: u64 = if tok_f > 0.0 && std.f64.is_finite(tok_f) {
+        let r = std.f64.round(tok_f)
+        if r >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else { r.to_u64() }
+    } else {
+        0
+    }
+    let cost = estimate_api_cost(pricing, mk, in_tok, cr_tok, cw_tok, out_tok, true)
+    let msg_id = match msg_id_opt {
+        .Some(id) => id
+        .None => "${stem}:${assistant_by_id.len()}"
+    }
+    assistant_by_id.insert(msg_id, (valid_ms, mk, tok_u, cost))
+}
+
+priv fn finalize_claude_file(
+    started_ms: Option<i64>,
+    first_model: Option<str>,
+    assistant_by_id: Map<str, (Option<i64>, str, u64, f64)>,
+    user_recs: [(str, Option<i64>)],
+    tz: time.TimeZone,
+) -> ClaudeParsedFile {
+    let .Some(s_ms) = started_ms else { return ClaudeParsedFile {} }
+    if assistant_by_id.is_empty() && user_recs.len == 0 { return ClaudeParsedFile {} }
+    let start_day = ms_to_local_day_num(tz, s_ms)
+    let fallback_model = match first_model { .Some(m) => m.clone(), .None => "anthropic/claude" }
+
+    let assistants: Vec<ClaudeAssistantRec> = Vec.with_capacity(assistant_by_id.len())
+    let a_keys = assistant_by_id.keys_view()
+    let a_vals = assistant_by_id.values_view()
+    for i in 0..a_keys.len {
+        let (ms_opt, mk, tok, cost) = a_vals[i].clone()
+        let dnum = match ms_opt { .Some(ms) => ms_to_local_day_num(tz, ms), .None => start_day }
+        assistants.push(ClaudeAssistantRec {
+            msg_id: a_keys[i].clone(),
+            day_num: dnum,
+            model_key: mk,
+            tokens: tok,
+            cost,
+        })
+    }
+
+    let users: Vec<ClaudeUserRec> = Vec.with_capacity(user_recs.len)
+    for i in 0..user_recs.len {
+        let (uk, ms_opt) = user_recs[i].clone()
+        let dnum = match ms_opt { .Some(ms) => ms_to_local_day_num(tz, ms), .None => start_day }
+        users.push(ClaudeUserRec { u_key: uk, day_num: dnum })
+    }
+
+    ClaudeParsedFile {
+        valid: true,
+        start_day_num: start_day,
+        fallback_model,
+        assistants: move assistants,
+        users: move users,
+    }
+}
+
+/// Stream-parse a single Claude Code JSONL/zstd file. Returns `(false, ...)` on I/O or zstd error
+/// so callers never cache transient read failures.
+pub fn parse_claude_single_file(
+    file_path: str,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> (bool, ClaudeParsedFile) needs { std.sys.Fs } {
+    let stem = canonical_session_stem(file_path)
+    let started_ms: Option<i64> = .None
+    let first_model: Option<str> = .None
+    let assistant_by_id: Map<str, (Option<i64>, str, u64, f64)> = Map.new()
+    let user_recs: Vec<(str, Option<i64>)> = []
+
+    let ok = for_each_line_file(file_path) { line =>
+        process_claude_line(
+            line, stem, tz, pricing,
+            mut started_ms, mut first_model, mut assistant_by_id, mut user_recs,
+        )
+    }
+    if !ok { return (false, ClaudeParsedFile {}) }
+    (true, finalize_claude_file(started_ms, first_model, assistant_by_id, user_recs.view_of(), tz))
+}
+
+pub fn parse_claude_bytes(
+    stem: str,
+    data: [u8],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> ClaudeParsedFile {
+    let started_ms: Option<i64> = .None
+    let first_model: Option<str> = .None
+    let assistant_by_id: Map<str, (Option<i64>, str, u64, f64)> = Map.new()
+    let user_recs: Vec<(str, Option<i64>)> = []
+
+    let pos: u64 = 0
+    while next_nonempty_line(data, mut pos) is .Some(span) {
+        process_claude_line(
+            data[span.start..span.end], stem, tz, pricing,
+            mut started_ms, mut first_model, mut assistant_by_id, mut user_recs,
+        )
+    }
+    finalize_claude_file(started_ms, first_model, assistant_by_id, user_recs.view_of(), tz)
+}
+
+/// Merge per-file parsed Claude records with cross-file dedup on `seen_assistant_ids` and `seen_user_keys`.
+pub fn merge_claude_parsed_files(files: [ClaudeParsedFile]) -> Vec<SessionData> {
+    let seen_assistant_ids: Set<str> = Set.new()
+    let seen_user_keys: Set<str> = Set.new()
+    let sessions: Vec<SessionData> = []
+
+    for i in 0..files.len {
+        if !files[i].valid { continue }
+        let models_used: Vec<str> = []
+        let days: Vec<DayActivity> = []
+        let fb_model = files[i].fallback_model
+
+        for j in 0..files[i].assistants.len() {
+            let rec = files[i].assistants[j].clone()
+            if !seen_assistant_ids.insert(rec.msg_id) { continue }
+            session_add_model_used(mut models_used, rec.model_key)
+            session_add_activity(mut days, rec.day_num, rec.model_key, 1, rec.tokens, rec.cost)
+        }
+
+        for j in 0..files[i].users.len() {
+            let urec = files[i].users[j].clone()
+            if !seen_user_keys.insert(urec.u_key) { continue }
+            session_add_model_used(mut models_used, fb_model)
+            session_add_activity(mut days, urec.day_num, fb_model, 1, 0, 0.0)
+        }
+
+        if days.is_empty() { continue }
+        sessions.push(SessionData {
+            harness: "claude",
+            start_day_num: files[i].start_day_num,
+            models_used: move models_used,
+            days: move days,
+        })
+    }
+    sessions
+}
