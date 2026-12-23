@@ -167,17 +167,17 @@ pub fn for_each_line_file_capped(
                 } catch {
                     _ => return false
                 }
-                if consumed == 0 || written > max_zstd_out - total_out { return false }
+                if (consumed == 0 && written == 0) || written > max_zstd_out - total_out { return false }
                 total_out += written
                 off += consumed
             }
         }
-        let fin_written = dec.finish_with { out_chunk =>
+        let fin_total = dec.finish_with { out_chunk =>
             feed_stream_lines(out_chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
         } catch {
             _ => return false
         }
-        if fin_written > max_zstd_out - total_out { return false }
+        if fin_total > max_zstd_out { return false }
     } else {
         loop {
             chunk_buf.clear()

@@ -713,6 +713,13 @@ test "B4 regression: zstd stream exceeding aggregate output cap returns false" {
         let ok_big = for_each_line_file_capped(p, 4096) { _ => seen_ok += 1 }
         assert ok_big && seen_ok == 20
 
+        // Stream between 51% and 99% of cap must succeed (`finish_with` returns cumulative total,
+        // NOT delta, so cap check must not double-count `d.total`).
+        let seen_mid: u64 = 0
+        let mid_cap = plain.len() + 16
+        let ok_mid = for_each_line_file_capped(p, mid_cap) { _ => seen_mid += 1 }
+        assert ok_mid && seen_mid == 20
+
         let seen_capped: u64 = 0
         let ok_small = for_each_line_file_capped(p, 64) { _ => seen_capped += 1 }
         assert !ok_small

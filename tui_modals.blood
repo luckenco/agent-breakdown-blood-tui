@@ -589,14 +589,19 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
             let show_bot_gap = avail_after_hdr >= 3
             let avail_bar_rows = avail_after_hdr - (if show_bot_gap { 1 } else { 0 })
             let bar_rows: u64 = if avail_bar_rows >= 2 { 2 } else { 1 }
-            let plot_bars = if daily_bars.len() > inner_w {
+            let needs_ds = daily_bars.len() > inner_w
+            let downsampled: Vec<SparkBar> = if needs_ds {
                 downsample_spark_bars(daily_bars.view_of(), inner_w)
             } else {
-                downsample_spark_bars(daily_bars.view_of(), daily_bars.len())
+                []
             }
             for ry in 0..bar_rows {
                 v.rich(width: .Fill, height: .fixed(1), background: plot_bg) { v =>
-                    emit_spark_bar_row_spans(mut v, plot_bars.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
+                    if needs_ds {
+                        emit_spark_bar_row_spans(mut v, downsampled.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
+                    } else {
+                        emit_spark_bar_row_spans(mut v, daily_bars.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
+                    }
                 }
             }
             if show_bot_gap {

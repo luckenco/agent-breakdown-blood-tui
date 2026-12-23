@@ -284,6 +284,17 @@ test "tui tiny 40x14, 20x8, 10x5 distinct model names, and 16x14 DayInspector me
     let _ = app16.draw { mut v => draw_tui_app(mut s, mut v) }
     assert app16.contains("900") && app16.contains("600")
     assert tui.audit_frame(app16.rt.view.decl, app16.rt.laid, app16.rt.grid).is_empty()
+
+    // Tiny-viewport modal audit_frame checks across all 3 modals at 40x14, 20x8, and 10x5
+    for mi in 0u64..3u64 {
+        s.modal = if mi == 0u64 { .Help } else if mi == 1u64 { .DayInspector { day_num: today } } else { .ModelDetail { row_idx: 0 } }
+        let _ = app40.draw { mut v => draw_tui_app(mut s, mut v) }
+        assert tui.audit_frame(app40.rt.view.decl, app40.rt.laid, app40.rt.grid).is_empty()
+        let _ = app20.draw { mut v => draw_tui_app(mut s, mut v) }
+        assert tui.audit_frame(app20.rt.view.decl, app20.rt.laid, app20.rt.grid).is_empty()
+        let _ = app10.draw { mut v => draw_tui_app(mut s, mut v) }
+        assert tui.audit_frame(app10.rt.view.decl, app10.rt.laid, app10.rt.grid).is_empty()
+    }
 }
 
 test "tui B10 nested drill-down, initial --harness pi Enter->Esc, Shift+Tab, mouse wheel, Ctrl-C" {
@@ -356,7 +367,8 @@ test "tui B10 independent routed clicks: pills, KPIs, rows, half-block sub_y, we
     }
     assert s.range_idx == 3u64
 
-    // Weekly 1y sparkline bar click derived purely from rendered grid block glyphs (no hit_test_*)!
+    // Weekly 1y sparkline non-selected-day bar click derived purely from rendered grid block glyphs!
+    s.selected_day_num = today - 20
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
     let sp_hit = qa_find_rightmost_spark_bar_cell(app, s.sp_rect)
     assert sp_hit is .Some(_)
@@ -415,6 +427,31 @@ test "tui B10 independent routed clicks: pills, KPIs, rows, half-block sub_y, we
     assert s.modal is .DayInspector { .. }
     if s.modal is .DayInspector { day_num } {
         assert day_num == target_day
+    }
+
+    // Daily 30d sparkline non-selected-day bar click (independent leftmost plotted bar = today - 10)
+    s.modal = .None
+    s.selected_day_num = today
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    let daily_bar_x: u16 = {
+        let found: u16 = 0u16
+        let row_end = s.sp_rect.y + s.sp_rect.h - 1u16
+        let c = s.sp_rect.x + 2u16
+        while c < s.sp_rect.x + s.sp_rect.w - 1u16 && found == 0u16 {
+            let txt = terminal.cell_text(app.rt.grid, c.to_u64(), (row_end - 1u16).to_u64())
+            if txt == "█" || txt == "▇" || txt == "▆" || txt == "▅" || txt == "▄" || txt == "▃" || txt == "▂" {
+                found = c
+            }
+            c += 1u16
+        }
+        found
+    }
+    assert daily_bar_x > s.sp_rect.x
+    let _ = qa_send_click(mut app, mut s, daily_bar_x, s.sp_rect.y + s.sp_rect.h - 2u16)
+    assert s.selected_day_num == today - 10
+    assert s.modal is .DayInspector { .. }
+    if s.modal is .DayInspector { day_num } {
+        assert day_num == today - 10
     }
 
     // Compact 80x24 half-block cell disambiguates top (Mon) vs bottom (Tue) via `sub_y`!
@@ -528,6 +565,7 @@ test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, a
     assert ds_bad[1].value == 42.0 && ds_bad[1].color == peak
 
     assert format_compact_metric_value(12345.67, .Cost) == "$12.3K"
+    assert format_compact_metric_value(999_960.0, .Cost) == "$1.0M"
 
     let today: i64 = 20445
     let s_zero = make_tui_state([], today, 1, 0, "all", .Harness, .None, false)

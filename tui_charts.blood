@@ -24,13 +24,13 @@ pub fn format_compact_metric_value(val: f64, kind: Metric) -> str {
     match kind {
         .Cost => {
             let d = "$"
-            if val >= 1_000_000.0 {
+            if val >= 999_950.0 {
                 "${d}${format_fixed(val / 1_000_000.0, 1)}M"
-            } else if val >= 10_000.0 {
+            } else if val >= 9_999.5 {
                 "${d}${format_fixed(val / 1_000.0, 1)}K"
-            } else if val >= 1_000.0 {
+            } else if val >= 999.95 {
                 "${d}${format_fixed(val / 1_000.0, 2)}K"
-            } else if val >= 100.0 {
+            } else if val >= 99.995 {
                 "${d}${format_fixed(val, 1)}"
             } else {
                 format_usd(val)
@@ -746,14 +746,22 @@ pub fn hit_test_sparkline(
     if c < plot_col_start || c >= plot_col_start + geom.plot_w { return .None }
 
     let px = c - plot_col_start
-    let plot_bars = if raw_bars.len() > geom.plot_w {
-        downsample_spark_bars(raw_bars.view_of(), geom.plot_w)
-    } else {
-        downsample_spark_bars(raw_bars.view_of(), raw_bars.len())
+    if raw_bars.len() > geom.plot_w {
+        let plot_bars = downsample_spark_bars(raw_bars.view_of(), geom.plot_w)
+        let nb = plot_bars.len()
+        if nb == 0 { return .None }
+        let lay = compute_spark_bar_layout(nb, geom.plot_w)
+        if px < lay.left_pad || px >= lay.left_pad + lay.used { return .None }
+        let stride = lay.bw + lay.gap
+        if stride == 0 { return .None }
+        let bx = px - lay.left_pad
+        let bi = bx / stride
+        let in_bar = bx % stride
+        if bi >= nb || in_bar >= lay.bw { return .None }
+        return .Some(clamp_day_num(range, plot_bars[bi].day_num))
     }
-    let nb = plot_bars.len()
-    if nb == 0 { return .None }
 
+    let nb = raw_bars.len()
     let lay = compute_spark_bar_layout(nb, geom.plot_w)
     if px < lay.left_pad || px >= lay.left_pad + lay.used { return .None }
     let stride = lay.bw + lay.gap
@@ -762,7 +770,7 @@ pub fn hit_test_sparkline(
     let bi = bx / stride
     let in_bar = bx % stride
     if bi >= nb || in_bar >= lay.bw { return .None }
-    .Some(clamp_day_num(range, plot_bars[bi].day_num))
+    .Some(clamp_day_num(range, raw_bars[bi].day_num))
 }
 
 /// Emit one row (`ry` in `0..bar_rows`) of eighth-block vertical sparkline columns inside an open `v.rich`.
@@ -910,12 +918,13 @@ pub fn draw_sparkline_panel(
             }
         }
 
-        // Y-axis + vertical eighth-block plot rows (downsample once per chart!).
+        // Y-axis + vertical eighth-block plot rows (downsample once per chart only when needed).
         let geom = compute_spark_plot_geometry(avail_cols, peak_axis_str)
-        let plot_bars = if raw_bars.len() > geom.plot_w {
+        let needs_ds = raw_bars.len() > geom.plot_w
+        let downsampled: Vec<SparkBar> = if needs_ds {
             downsample_spark_bars(raw_bars.view_of(), geom.plot_w)
         } else {
-            downsample_spark_bars(raw_bars.view_of(), raw_bars.len())
+            []
         }
         let b_rows = bar_rows.to_u64()
 
@@ -933,7 +942,11 @@ pub fn draw_sparkline_panel(
                 if geom.axis_w > 0 {
                     v.span(axis_txt, .{ foreground: muted, background: bg })
                 }
-                emit_spark_bar_row_spans(mut v, plot_bars.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
+                if needs_ds {
+                    emit_spark_bar_row_spans(mut v, downsampled.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
+                } else {
+                    emit_spark_bar_row_spans(mut v, raw_bars.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
+                }
             }
         }
     }
@@ -1064,6 +1077,11 @@ pub fn draw_share_bar_panel(
             let shown_segs: u64 = 0
             let shown_named: u64 = 0
 
+            // Precompute display widths so we never reserve an overflow badge when all remaining
+            // actual legend entries already fit cleanly in the remaining width.
+            let seg_names: Vec<str> = Vec.with_capacity(n_segs)
+            let seg_pcts: Vec<str> = Vec.with_capacity(n_segs)
+            let seg_item_ws: Vec<u64> = Vec.with_capacity(n_segs)
             for i in 0..n_segs {
                 let seg = segs[i]
                 let share = if std.f64.is_finite(seg.weight) && seg.weight > 0.0 {
@@ -1074,19 +1092,41 @@ pub fn draw_share_bar_panel(
                 let pct: u64 = std.f64.round(share * 100.0).to_u64()
                 let pct_txt = " ${pct}%"
                 let name = fit_display_text(seg.label, max_name_w, v.width_method)
-                let name_w = ui.tokens.str_width_with(name, v.width_method)
-                let pct_w = ui.tokens.str_width_with(pct_txt, v.width_method)
+                let item_core_w = 2 + ui.tokens.str_width_with(name, v.width_method) + ui.tokens.str_width_with(pct_txt, v.width_method)
+                seg_names.push(move name)
+                seg_pcts.push(move pct_txt)
+                seg_item_ws.push(item_core_w)
+            }
+            // Suffix widths of all items strictly after index `i` (each separated by a 2-cell gap).
+            let suffix_after_w: Vec<u64> = Vec.filled<u64>(n_segs, 0)
+            if n_segs > 1 {
+                let acc: u64 = 0
+                let k = n_segs - 1
+                while k > 0 {
+                    acc = sat_add_u64(acc, 2 + seg_item_ws[k])
+                    k -= 1
+                    suffix_after_w[k] = acc
+                }
+            }
+
+            for i in 0..n_segs {
+                let seg = segs[i]
                 let gap_w: u64 = if shown_segs > 0 { 2 } else { 0 }
-                let item_w = gap_w + 2 + name_w + pct_w // "● " = 2 cells
+                let item_w = gap_w + seg_item_ws[i]
                 let is_tail = has_synthetic_tail && i + 1 == n_segs
 
-                // Exact width reservation for the overflow indicator that would follow if we stop after `i`.
+                // Only reserve overflow-suffix width when the remaining actual entries do NOT all fit.
                 let reserve: u64 = if i + 1 < n_segs {
-                    let next_named = shown_named + (if is_tail { 0 } else { 1 })
-                    let rem_named = if pos_rows > next_named { pos_rows - next_named } else { 0 }
-                    let rem_unattr_only = rem_named == 0 && has_synthetic_tail && unattr_rem > 0.0
-                    let rlbl = share_overflow_label(rem_named, rem_unattr_only)
-                    if rlbl.is_empty() { 0 } else { 2 + ui.tokens.str_width_with(rlbl, v.width_method) }
+                    let rem_actual_w = suffix_after_w[i]
+                    if used_w + item_w + rem_actual_w <= inner_w {
+                        0
+                    } else {
+                        let next_named = shown_named + (if is_tail { 0 } else { 1 })
+                        let rem_named = if pos_rows > next_named { pos_rows - next_named } else { 0 }
+                        let rem_unattr_only = rem_named == 0 && has_synthetic_tail && unattr_rem > 0.0
+                        let rlbl = share_overflow_label(rem_named, rem_unattr_only)
+                        if rlbl.is_empty() { 0 } else { 2 + ui.tokens.str_width_with(rlbl, v.width_method) }
+                    }
                 } else {
                     0
                 }
@@ -1098,8 +1138,8 @@ pub fn draw_share_bar_panel(
                     v.span("  ", .{ foreground: muted, background: strip_bg })
                 }
                 v.span("● ", .{ foreground: tui_rgb(seg.color), background: strip_bg })
-                v.span(name, .{ foreground: primary, background: strip_bg })
-                v.span(pct_txt, .{ foreground: muted, background: strip_bg })
+                v.span(seg_names[i], .{ foreground: primary, background: strip_bg })
+                v.span(seg_pcts[i], .{ foreground: muted, background: strip_bg })
                 used_w += item_w
                 shown_segs += 1
                 if !is_tail {
