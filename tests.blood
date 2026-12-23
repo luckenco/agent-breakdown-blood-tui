@@ -832,6 +832,23 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     assert segs_huge.len() == 7
     assert segs_huge[6].label == "other (+1)"
     assert segs_huge[6].weight == huge.to_f64()
+
+    // normalized_share_ratio: exact 7/40 = 0.175 -> 18% (no 1-ULP division drift) AND [1e308, 1e308] -> 0.5!
+    let exact_entries = [
+        KeyValueF64 { key: "a", value: 27.0 },
+        KeyValueF64 { key: "b", value: 7.0 },
+        KeyValueF64 { key: "c", value: 2.0 },
+        KeyValueF64 { key: "d", value: 2.0 },
+        KeyValueF64 { key: "e", value: 2.0 },
+    ]
+    let r_exact = normalized_share_ratio(7.0, exact_entries, 40.0)
+    assert std.f64.round(r_exact * 100.0) == 18.0
+    let huge_cost_entries = [
+        KeyValueF64 { key: "a", value: 1e308 },
+        KeyValueF64 { key: "b", value: 1e308 },
+    ]
+    let r_ovf = normalized_share_ratio(1e308, huge_cost_entries, 1e308)
+    assert std.f64.abs(r_ovf - 0.5) < 1e-12
 }
 
 test "B8 regression: sparkline downsampling handles zero width, peaks, selected non-peak, and uneven buckets" {
