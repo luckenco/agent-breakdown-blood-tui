@@ -609,6 +609,22 @@ priv fn draw_kpi_card_box(
     }
 }
 
+priv fn format_compact_rate_per_day(total: f64, days: i64, is_cost: bool) -> str {
+    let d = if days > 0 { days.to_f64() } else { 1.0 }
+    let avg = total / d
+    if is_cost {
+        "${format_usd(avg)}/d"
+    } else if avg >= 10_000.0 {
+        "${format_count(std.f64.round(avg).to_u64())}/d"
+    } else if avg >= 100.0 {
+        "${format_count(std.f64.round(avg).to_u64())}/d"
+    } else if avg >= 10.0 {
+        "${format_fixed(avg, 1)}/d"
+    } else {
+        "${format_fixed(avg, 2)}/d"
+    }
+}
+
 priv fn draw_kpi_row(
     mut v: tui.View<TuiMsg>,
     range: RangeData,
@@ -638,12 +654,13 @@ priv fn draw_kpi_row(
         return
     }
 
-    let tok_rate = format_rate_per_day(range.total_tokens.to_f64(), days, false)
-    let sess_rate = format_rate_per_day(range.sessions.to_f64(), days, false)
-    let msg_rate = format_rate_per_day(range.total_messages.to_f64(), days, false)
-    let cost_rate = format_rate_per_day(range.total_cost, days, true)
     let compact_strip = vh <= 26
     let tall = vh >= 32
+    let short_rate = compact_strip || vw < 98
+    let tok_rate = if short_rate { format_compact_rate_per_day(range.total_tokens.to_f64(), days, false) } else { format_rate_per_day(range.total_tokens.to_f64(), days, false) }
+    let sess_rate = if short_rate { format_compact_rate_per_day(range.sessions.to_f64(), days, false) } else { format_rate_per_day(range.sessions.to_f64(), days, false) }
+    let msg_rate = if short_rate { format_compact_rate_per_day(range.total_messages.to_f64(), days, false) } else { format_rate_per_day(range.total_messages.to_f64(), days, false) }
+    let cost_rate = if short_rate { format_compact_rate_per_day(range.total_cost, days, true) } else { format_rate_per_day(range.total_cost, days, true) }
     let row_h: u16 = if compact_strip { 2u16 } else if tall { 5u16 } else { 4u16 }
 
     v.row_keyed("kpis", width: .Fill, height: .fixed(row_h), gap: 1) { v =>
@@ -821,6 +838,12 @@ pub fn draw_tui_app(mut s: TuiAppState, mut v: tui.View<TuiMsg>) {
 
         let hint_left = if tiny {
             "1-4 Tab g Enter ? q"
+        } else if vw < 108 {
+            if s.prev_harness_filter is .Some(_) {
+                "1-4 rng  Tab met  g grp  Esc back  d day  r ref  ? help  q quit"
+            } else {
+                "1-4 rng  Tab met  g grp  f flt  Enter drill  d day  ? help  q quit"
+            }
         } else if s.prev_harness_filter is .Some(_) {
             "1-4 range  Tab metric  g group  Esc back  Enter detail  [/] day  d inspect  r refresh  ? help  q quit"
         } else {

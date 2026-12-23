@@ -630,8 +630,13 @@ pub fn draw_sparkline_panel(
             }
         }
 
-        // Y-axis + vertical eighth-block plot rows
-        let axis_w: u64 = if inner_w >= 32 { 8 } else { 6 }
+        // Y-axis + vertical eighth-block plot rows (size Y-axis dynamically so `893.7M` / `$383.24`
+        // display unclipped on `80x24` while preserving plot room on narrow viewports).
+        let peak_cols = ui.tokens.str_width_with(peak_val_str, v.width_method)
+        let desired_axis = peak_cols + 1
+        let clamped_axis: u64 = if desired_axis < 6 { 6 } else if desired_axis > 9 { 9 } else { desired_axis }
+        let max_axis: u64 = if inner_w > 10 { inner_w - 10 } else if inner_w > 4 { inner_w - 4 } else { 0 }
+        let axis_w: u64 = if clamped_axis <= max_axis { clamped_axis } else { max_axis }
         let plot_w: u64 = if inner_w > axis_w { inner_w - axis_w } else { 0 }
         let label_cols: u64 = if axis_w > 1 { axis_w - 1 } else { 0 }
         let b_rows = bar_rows.to_u64()

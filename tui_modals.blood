@@ -465,12 +465,17 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
             )
             v.text(spark_lbl, foreground: lbl, background: bg, width: .Fill)
 
-            let avail_bar_rows = rem - 1 - (if show_gap { 1 } else { 0 })
+            let avail_after_hdr = rem - 1 - (if show_gap { 1 } else { 0 })
+            let show_bot_gap = avail_after_hdr >= 3
+            let avail_bar_rows = avail_after_hdr - (if show_bot_gap { 1 } else { 0 })
             let bar_rows: u64 = if avail_bar_rows >= 2 { 2 } else { 1 }
             for ry in 0..bar_rows {
                 v.rich(width: .Fill, height: .fixed(1), background: plot_bg) { v =>
                     emit_spark_bar_row_spans(mut v, daily_bars.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
                 }
+            }
+            if show_bot_gap {
+                v.spacer(.fixed(1), .fixed(1))
             }
         }
 

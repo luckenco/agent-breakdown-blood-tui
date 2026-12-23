@@ -1,0 +1,343 @@
+namespace agent_breakdown_blood_tui
+
+priv fn qa_send_key(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, code: u32, mods: u8) -> (tui.Action, bool) {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    if app.press(code, mods) is .Some(mi) {
+        if app.rt.msg_at(mi) is .Some(m) {
+            return (tui_state_update(mut s, move m), false)
+        }
+    }
+    tui_handle_event_pure(mut s, ev)
+}
+
+priv fn qa_sample_sessions(today: i64) -> Vec<SessionData> {
+    let s1 = SessionData {
+        harness: "antigravity",
+        start_day_num: today,
+        models_used: ["antigravity/gemini-4-neon-high"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 10,
+            tokens: 1_500_000,
+            total_cost: 4.20,
+            by_model: [
+                ModelDayStats { model: "antigravity/gemini-4-neon-high", messages: 10, tokens: 1_500_000, cost: 4.20 },
+            ],
+        }],
+    }
+    let s2 = SessionData {
+        harness: "pi",
+        start_day_num: today - 2,
+        models_used: ["openai/gpt-6.2-sol"],
+        days: [DayActivity {
+            day_num: today - 2,
+            messages: 4,
+            tokens: 1500,
+            total_cost: 0.42,
+            by_model: [
+                ModelDayStats { model: "openai/gpt-6.2-sol", messages: 4, tokens: 1500, cost: 0.42 },
+            ],
+        }],
+    }
+    let s3 = SessionData {
+        harness: "codex",
+        start_day_num: today - 10,
+        models_used: ["openai/gpt-6.3-astra"],
+        days: [DayActivity {
+            day_num: today - 10,
+            messages: 2,
+            tokens: 250_000,
+            total_cost: 1.10,
+            by_model: [
+                ModelDayStats { model: "openai/gpt-6.3-astra", messages: 2, tokens: 250_000, cost: 1.10 },
+            ],
+        }],
+    }
+    [s1, s2, s3]
+}
+
+test "tui wide 120x38 renders full dashboard with zero layout or frame errors" {
+    let today: i64 = 20445
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+
+    assert app.contains("Agent Breakdown")
+    assert app.contains("TOKENS")
+    assert app.contains("SESSIONS")
+    assert app.contains("MESSAGES")
+    assert app.contains("API-EQUIV COST")
+    assert app.contains("Activity")
+    assert app.contains("Daily Trend")
+    assert app.contains("mix")
+    assert app.contains("antigravity")
+    assert app.contains("pi")
+    assert app.contains("codex")
+    assert app.contains("? help")
+
+    let lint = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    let audit = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert lint.is_empty()
+    assert audit.is_empty()
+
+    // Grid cell readback exposes truecolor RGB values on rendered widgets
+    let saw_rgb = false
+    for r in 0u64..38u64 {
+        for c in 0u64..120u64 {
+            let cell = terminal.cell(app.rt.grid, c, r)
+            let fg = terminal.unpack_fg(cell.b)
+            let bg = terminal.unpack_bg(cell.b)
+            if (fg is terminal.Color.Rgb { .. }) || (bg is terminal.Color.Rgb { .. }) {
+                saw_rgb = true
+                break
+            }
+        }
+        if saw_rgb { break }
+    }
+    assert saw_rgb
+}
+
+test "tui compact 80x24 shows full table row and percentage share with zero overlap" {
+    let today: i64 = 20445
+    let pi_only = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/gpt-6.2-sol"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 4,
+            tokens: 1500,
+            total_cost: 0.42,
+            by_model: [
+                ModelDayStats { model: "openai/gpt-6.2-sol", messages: 4, tokens: 1500, cost: 0.42 },
+            ],
+        }],
+    }
+    let s = make_tui_state([pi_only], today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+
+    // Find the pi table row and assert both exact token count and unclipped 100% share
+    let found_pi_row = false
+    for r in 0u64..24u64 {
+        let line = app.row(r)
+        if line.contains("pi") && line.contains("1,500") && line.contains("100%") {
+            found_pi_row = true
+            break
+        }
+    }
+    assert found_pi_row
+    assert app.contains("mix")
+    assert app.contains("Daily Trend")
+
+    let lint = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    let audit = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert lint.is_empty()
+    assert audit.is_empty()
+
+    // Test all 4 ranges at 80x24 including 1y recent-week slicing
+    for ri in 0u64..4u64 {
+        s.range_idx = ri
+        let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}
+
+test "tui tiny 40x14 never overwrites card borders or overflows lines" {
+    let today: i64 = 20445
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(40u16, 14u16)
+
+    for ri in 0u64..4u64 {
+        s.range_idx = ri
+        let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+        assert app.contains("Breakdown")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Heatmap block glyphs must never overwrite card border rows
+        for r in 0u64..14u64 {
+            let line = app.row(r)
+            if line.starts_with("╰") || line.starts_with("╭") {
+                assert !line.contains("▀") && !line.contains("▄") && !line.contains("█")
+            }
+        }
+    }
+
+    // Open every modal at tiny 40x14 and verify clamped rendering with zero audit errors
+    s.modal = .Help
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    s.modal = .DayInspector { day_num: today }
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    s.modal = .ModelDetail { row_idx: 0 }
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "tui peak-preserving sparkline downsampling keeps final-day spike and selection" {
+    let base = Rgb { r: 10u8, g: 20u8, b: 30u8 }
+    let peak = Rgb { r: 255u8, g: 0u8, b: 0u8 }
+    let bars: Vec<SparkBar> = Vec.with_capacity(90)
+    for i in 0u64..90u64 {
+        if i == 89u64 {
+            bars.push(SparkBar { value: 500.0, color: peak, selected: true })
+        } else {
+            bars.push(SparkBar { value: 1.0, color: base, selected: false })
+        }
+    }
+    let ds = downsample_spark_bars(bars.view_of(), 20u64)
+    assert ds.len() == 20u64
+    assert ds[19].value == 500.0
+    assert ds[19].color == peak
+    assert ds[19].selected
+}
+
+test "tui hamilton allocation handles 99.8/0.1/0.1 and mixed 1 attributed + 9 model-less" {
+    // 99.8 / 0.1 / 0.1 across 100 cells -> sums to exact 100 and keeps both 0.1 segments >= 1
+    let w = allocate_bar_widths([99.8, 0.1, 0.1], 100u64, 1u64)
+    assert w.len() == 3u64
+    assert w[0] + w[1] + w[2] == 100u64
+    assert w[1] >= 1u64 && w[2] >= 1u64
+
+    // Mixed 1 attributed + 9 model-less sessions -> 10% share and 10/90 split with "unattributed"
+    let today: i64 = 20445
+    let sessions: Vec<SessionData> = []
+    sessions.push(SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/gpt-6.2-sol"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 1,
+            tokens: 1000,
+            total_cost: 0.1,
+            by_model: [ModelDayStats { model: "openai/gpt-6.2-sol", messages: 1, tokens: 1000, cost: 0.1 }],
+        }],
+    })
+    for _ in 0u64..9u64 {
+        sessions.push(SessionData {
+            harness: "codex",
+            start_day_num: today,
+            models_used: [],
+            days: [DayActivity {
+                day_num: today,
+                messages: 1,
+                tokens: 0,
+                total_cost: 0.0,
+                by_model: [],
+            }],
+        })
+    }
+    let ranges = build_all_ranges(sessions.view_of(), today, "all", .Model)
+    let pal = choose_palette(ranges.r30, .Sessions, .Model, 6)
+    let segs = build_share_segments(ranges.r30, pal, .Sessions)
+    assert segs.len() == 2u64
+    assert segs[1].label == "unattributed"
+    let sw: Vec<f64> = []
+    for i in 0u64..segs.len() { sw.push(segs[i].weight) }
+    let widths = allocate_bar_widths(sw.view_of(), 100u64, 1u64)
+    assert widths[0] == 10u64 && widths[1] == 90u64
+}
+
+test "tui drill-down, Esc back, and help modal key swallowing work cleanly" {
+    let today: i64 = 20445
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+
+    // Drill into row 0 (antigravity) -> switches to Model mode filtered to antigravity
+    let _ = qa_send_key(mut app, mut s, terminal.KEY_ENTER, 0)
+    assert s.harness_filter == "antigravity"
+    assert s.group_mode is .Model
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app.contains("gemini-4-neon-high")
+
+    // Esc backs out cleanly to all harnesses
+    let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
+    assert s.harness_filter == "all"
+    assert s.group_mode is .Harness
+
+    // Open '?' Help modal and assert background keys are swallowed
+    let _ = qa_send_key(mut app, mut s, '?', 0)
+    assert s.modal is .Help
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app.contains("Keyboard Shortcuts")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    let _ = qa_send_key(mut app, mut s, 'g', 0)
+    let _ = qa_send_key(mut app, mut s, '3', 0)
+    let _ = qa_send_key(mut app, mut s, 'm', 0)
+    let _ = qa_send_key(mut app, mut s, 'f', 0)
+    assert s.group_mode is .Harness
+    assert s.range_idx == 1u64
+    assert s.mode_idx == 0u64
+    assert s.harness_filter == "all"
+
+    let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
+    assert s.modal is .None
+}
+
+test "tui refresh preserves selected calendar date across midnight rollover and closes stale detail modal" {
+    let today: i64 = 20445
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Model, .None, false)
+    s.selected_day_num = today
+    let prev_date = day_num_to_key(s.selected_day_num)
+    s.modal = .ModelDetail { row_idx: 0 }
+
+    // Simulate midnight rollover with empty dataset on `tomorrow`
+    let tomorrow = today + 1
+    let empty_ds = LoadedDataset {
+        today_day_num: tomorrow,
+        sessions: [],
+    }
+    tui_state_apply_dataset(mut s, move empty_ds)
+
+    assert s.modal is .None
+    assert s.selected_day_num == today
+    assert day_num_to_key(s.selected_day_num) == prev_date
+    let r = s.ranges.get(s.range_idx)
+    // Index shifted from 29 (today on old window) to 28 (yesterday on new window)
+    assert day_idx_for_num(r, s.selected_day_num) == 28u64
+}
+
+test "tui unicode CJK emoji and control char sanitization stay within 80x24 width" {
+    let today: i64 = 20445
+    let nasty_model = "provider/日本語モデル名テスト❤️🔥\u{001B}[31m\u{202E}\u{2028}長い名前検証"
+    let clean = sanitize_display_text(nasty_model)
+    assert !clean.contains("\u{001B}")
+    assert !clean.contains("\u{202E}")
+    assert !clean.contains("\u{2028}")
+    assert clean.contains("日本語")
+
+    let sess = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: [nasty_model.clone()],
+        days: [DayActivity {
+            day_num: today,
+            messages: 5,
+            tokens: 12_345,
+            total_cost: 0.99,
+            by_model: [
+                ModelDayStats { model: nasty_model, messages: 5, tokens: 12_345, cost: 0.99 },
+            ],
+        }],
+    }
+    let s = make_tui_state([sess], today, 1, 0, "all", .Model, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+
+    // Every rendered row must fit inside 80 columns and leak zero ESC/bidi controls
+    let wm = ui.tokens.WidthMethod.Unicode
+    for r in 0u64..24u64 {
+        let line = app.row(r)
+        assert ui.tokens.str_width_with(line, wm) <= 80u64
+        assert !line.contains("\u{001B}")
+        assert !line.contains("\u{202E}")
+        assert !line.contains("\u{2028}")
+    }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
