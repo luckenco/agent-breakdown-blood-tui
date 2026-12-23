@@ -602,10 +602,17 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
     let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ENTER, 0)
     assert state.harness_filter == "pi" && state.group_mode is .Model
 
-    // B1: Tab switches metric without focus drift; Down->Enter opens ModelDetail for row 1 (openai/m3)
+    // B1: Immediate Tab -> Enter via TestApp.press activates selected row 0 (openai/m2) without focus drift
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
     let _ = dispatch_test_key(mut app, mut state, terminal.KEY_TAB, 0)
     assert state.mode_idx == 1
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.modal is .ModelDetail { row_idx: 0 }
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+
+    // B1: Down -> Enter opens ModelDetail for row 1 (openai/m3)
     let _ = dispatch_test_key(mut app, mut state, terminal.KEY_DOWN, 0)
     assert state.table.selected == 1
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
@@ -620,6 +627,40 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
     assert state.range_idx == prev_range
     let _ = tui_state_update(mut state, .SetMetric { idx: 3 })
     assert state.mode_idx == 1
+
+    // B2: Real routed TestApp.click on background KPI area while modal open does NOT mutate metric,
+    // and backdrop click outside the centered overlay dispatches CloseModal!
+    let kpi_id = tui.Id.root().child("root").child("kpis").child("kpi_cost")
+    if app.rt.node_rect(kpi_id) is .Some(kr) {
+        if app.click(kr.x + 1, kr.y + 1) is .Some(mi) {
+            if app.rt.msg_at(mi) is .Some(m) {
+                let _ = tui_state_update(mut state, move m)
+            }
+        }
+        assert state.mode_idx == 1
+    }
+    // Re-open ModelDetail if backdrop click closed it, then verify explicit backdrop click at (1, 1) closes it
+    state.modal = .ModelDetail { row_idx: 1 }
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    let bd_msg = app.click(1u16, 1u16)
+    assert bd_msg is .Some(_)
+    if bd_msg is .Some(mi) {
+        if app.rt.msg_at(mi) is .Some(m) {
+            let _ = tui_state_update(mut state, move m)
+        }
+    }
+    assert state.modal is .None
+
+    // B2: DayInspector opens visibly via 'd' key and closes via Esc
+    let _ = dispatch_test_key(mut app, mut state, 'd', 0)
+    assert state.modal is .DayInspector { .. }
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    assert app.contains("Day Inspector:") && app.contains("Esc: close")
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+
+    // Re-open ModelDetail to test refresh clamping/closing when rows shrink
+    state.modal = .ModelDetail { row_idx: 1 }
 
     // B2: Refresh shrinking row list clamps stale ModelDetail; empty rows closes modal
     let ds_shrunk = LoadedDataset {
@@ -679,7 +720,7 @@ test "B5 regression: valid-header incomplete cache JSON is rejected instead of r
         let cpath = "/cache/incomplete.json"
         let _ = std.sys.Fs.make_dir_all("/cache") catch { std.sys.IoError { .. } => {} }
         // Header + pi_deps present, but pi_sessions omitted!
-        let incomplete = "{\"version\":4,\"tz_sig\":\"0:0:\",\"pricing_sig\":\"1:2\",\"pi_deps\":[{\"path\":\"/p\",\"mtime_ns\":1,\"size\":2}]}"
+        let incomplete = "{\"version\":5,\"tz_sig\":\"0:0:\",\"pricing_sig\":\"1:2\",\"pi_deps\":[{\"path\":\"/p\",\"mtime_ns\":1,\"size\":2}]}"
         std.sys.Fs.write_atomic(cpath, incomplete)?
         let loaded = load_cache_index(cpath, "0:0:", "1:2")
         assert loaded.pi_deps.is_empty()
@@ -697,17 +738,20 @@ test "B6 regression: Hamilton allocation handles huge weights, u64::MAX width, n
     let w_nf = allocate_bar_widths([nan, inf, -5.0, 25.0, 75.0], 100, 1)
     assert w_nf.len() == 5 && w_nf[0] == 0 && w_nf[1] == 0 && w_nf[2] == 0 && w_nf[3] == 25 && w_nf[4] == 75
 
-    // Extreme total_cells == u64::MAX must never overflow or hang.
+    // Extreme total_cells == u64::MAX must split equal weights evenly (exact u64::MAX / 3 each).
     let w_max = allocate_bar_widths([1.0, 1.0], std.u64.MAX, 4)
     assert w_max.len() == 2
     assert w_max[0] == std.u64.MAX - w_max[1]
+    let w_max3 = allocate_bar_widths([1.0, 1.0, 1.0], std.u64.MAX, 1)
+    let third = std.u64.MAX / 3u64
+    assert w_max3.len() == 3 && w_max3[0] == third && w_max3[1] == third && w_max3[2] == third
 
     // Infeasible min_cells > total_cells falls back cleanly and sums to total_cells.
     let w_infeas = allocate_bar_widths([1.0, 2.0, 3.0], 5, 10)
     assert w_infeas.len() == 3 && w_infeas[0] + w_infeas[1] + w_infeas[2] == 5
 }
 
-test "B7 regression: floating-point cost summation dust does not create phantom unattributed share" {
+test "B7 regression: cost summation dust and >2^53 integer tokens do not create phantom unattributed share" {
     let today: i64 = 20445
     let s = SessionData {
         harness: "pi",
@@ -716,24 +760,35 @@ test "B7 regression: floating-point cost summation dust does not create phantom 
         days: [DayActivity {
             day_num: today,
             messages: 3,
-            tokens: 300,
+            tokens: (1u64 << 53) + 2u64,
             total_cost: 0.1 + 0.2 + 0.3,
             by_model: [
-                ModelDayStats { model: "m/a", messages: 1, tokens: 100, cost: 0.1 },
-                ModelDayStats { model: "m/b", messages: 1, tokens: 100, cost: 0.2 },
-                ModelDayStats { model: "m/c", messages: 1, tokens: 100, cost: 0.3 },
+                ModelDayStats { model: "m/a", messages: 1, tokens: 1u64 << 53, cost: 0.1 },
+                ModelDayStats { model: "m/b", messages: 1, tokens: 1u64, cost: 0.2 },
+                ModelDayStats { model: "m/c", messages: 1, tokens: 1u64, cost: 0.3 },
             ],
         }],
     }
     let ranges = build_all_ranges([s], today, "all", .Model)
-    let pal = choose_palette(ranges.r7, .Cost, .Model, 6)
-    let segs = build_share_segments(ranges.r7, pal, .Cost)
-    assert segs.len() == 3
-    for i in 0..segs.len() {
-        assert segs[i].label != "unattributed"
+    let pal_cost = choose_palette(ranges.r7, .Cost, .Model, 6)
+    let segs_cost = build_share_segments(ranges.r7, pal_cost, .Cost)
+    assert segs_cost.len() == 3
+    for i in 0..segs_cost.len() {
+        assert segs_cost[i].label != "unattributed"
     }
-    let cli = render_cli_once_ascii(ranges, 0, 3, "all", .Model, 96)
-    assert !cli.contains("unattributed")
+    let cli_cost = render_cli_once_ascii(ranges, 0, 3, "all", .Model, 96)
+    assert !cli_cost.contains("unattributed")
+
+    // Exact u64 attribution above 2^53 (2^53 + 1 + 1 == total_tokens): zero phantom unattributed share!
+    assert range_unattributed_remainder(ranges.r7, .Tokens) == 0.0
+    let pal_tok = choose_palette(ranges.r7, .Tokens, .Model, 6)
+    let segs_tok = build_share_segments(ranges.r7, pal_tok, .Tokens)
+    assert segs_tok.len() == 3
+    for i in 0..segs_tok.len() {
+        assert segs_tok[i].label != "unattributed"
+    }
+    let cli_tok = render_cli_once_ascii(ranges, 0, 0, "all", .Model, 96)
+    assert !cli_tok.contains("unattributed")
 }
 
 test "B8 regression: sparkline downsampling handles zero width, peaks, selected non-peak, and uneven buckets" {

@@ -237,38 +237,46 @@ pub fn graph_metric_for_range(range: RangeData, requested: Metric) -> GraphMetri
 
 pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF64>, f64) {
     let entries: Vec<KeyValueF64> = []
-    let total: f64 = match kind {
+    let eff_total: f64 = match kind {
         .Cost => {
             let ks = range.group_cost.keys_view()
             let vs = range.group_cost.values_view()
+            let gsum: f64 = 0.0
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i] })
+                gsum = add_finite_cost(gsum, vs[i])
             }
-            range.total_cost
+            if gsum > range.total_cost { gsum } else { range.total_cost }
         }
         .Tokens => {
             let ks = range.group_tokens.keys_view()
             let vs = range.group_tokens.values_view()
+            let gsum: u64 = 0
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+                gsum = sat_add_u64(gsum, vs[i])
             }
-            range.total_tokens.to_f64()
+            (if gsum > range.total_tokens { gsum } else { range.total_tokens }).to_f64()
         }
         .Messages => {
             let ks = range.group_messages.keys_view()
             let vs = range.group_messages.values_view()
+            let gsum: u64 = 0
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+                gsum = sat_add_u64(gsum, vs[i])
             }
-            range.total_messages.to_f64()
+            (if gsum > range.total_messages { gsum } else { range.total_messages }).to_f64()
         }
         .Sessions => {
             let ks = range.group_sessions.keys_view()
             let vs = range.group_sessions.values_view()
+            let gsum: u64 = 0
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
+                gsum = sat_add_u64(gsum, vs[i])
             }
-            range.sessions.to_f64()
+            (if gsum > range.sessions { gsum } else { range.sessions }).to_f64()
         }
     }
     entries.sort_by { a, b =>
@@ -276,11 +284,6 @@ pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF6
         else if b.value < a.value { Ordering.Less }
         else { Ordering.Equal }
     }
-    let group_sum: f64 = 0.0
-    for i in 0..entries.len() {
-        group_sum = add_finite_cost(group_sum, entries[i].value)
-    }
-    let eff_total = if group_sum > total { group_sum } else { total }
     (move entries, eff_total)
 }
 
@@ -389,33 +392,73 @@ pub fn unattributed_remainder(total: f64, group_sum: f64, kind: Metric) -> f64 {
     diff
 }
 
-/// Build ordered stacked share segments using the unified denominator `max(sum(group_values), total)`
-/// so unattributed remainder (e.g. model-less sessions) is represented accurately.
+/// Exact unattributed remainder for `range` and `kind`:
+/// - Integer metrics (`.Tokens`, `.Messages`, `.Sessions`) sum in exact `u64` so values above
+///   `2^53` never suffer `f64` rounding drift.
+/// - `.Cost` applies relative epsilon tolerance (`max(1e-12, total * 1e-9)`).
+pub fn range_unattributed_remainder(range: RangeData, kind: Metric) -> f64 {
+    match kind {
+        .Tokens => {
+            let vs = range.group_tokens.values_view()
+            let sum: u64 = 0
+            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
+            if range.total_tokens > sum { (range.total_tokens - sum).to_f64() } else { 0.0 }
+        }
+        .Messages => {
+            let vs = range.group_messages.values_view()
+            let sum: u64 = 0
+            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
+            if range.total_messages > sum { (range.total_messages - sum).to_f64() } else { 0.0 }
+        }
+        .Sessions => {
+            let vs = range.group_sessions.values_view()
+            let sum: u64 = 0
+            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
+            if range.sessions > sum { (range.sessions - sum).to_f64() } else { 0.0 }
+        }
+        .Cost => {
+            let vs = range.group_cost.values_view()
+            let sum: f64 = 0.0
+            for i in 0..vs.len { sum = add_finite_cost(sum, vs[i]) }
+            unattributed_remainder(range.total_cost, sum, .Cost)
+        }
+    }
+}
+
+/// Build ordered stacked share segments using exact `u64` attribution for integer metrics and
+/// relative-epsilon tolerance for `.Cost` so unattributed remainder is represented accurately.
 pub fn build_share_segments(
     range: RangeData,
     palette: Palette,
     kind: Metric,
 ) -> Vec<ShareSegment> {
-    let (rows_all, denom) = group_entries_for_kind(range, kind)
+    let (rows_all, _) = group_entries_for_kind(range, kind)
     let segs: Vec<ShareSegment> = []
 
-    let covered: f64 = 0.0
-    let group_sum: f64 = 0.0
-    for i in 0..rows_all.len() {
-        group_sum = add_finite_cost(group_sum, rows_all[i].value)
-    }
-
+    let covered_f: f64 = 0.0
+    let covered_u: u64 = 0
     for i in 0..palette.ordered_keys.len() {
         let k = palette.ordered_keys[i]
-        let val: f64 = 0.0
-        for j in 0..rows_all.len() {
-            if rows_all[j].key == k {
-                val = rows_all[j].value
-                break
+        let val: f64 = match kind {
+            .Cost => range.group_cost.lookup_str(k) ?? 0.0
+            .Tokens => {
+                let u = range.group_tokens.lookup_str(k) ?? 0
+                covered_u = sat_add_u64(covered_u, u)
+                u.to_f64()
+            }
+            .Messages => {
+                let u = range.group_messages.lookup_str(k) ?? 0
+                covered_u = sat_add_u64(covered_u, u)
+                u.to_f64()
+            }
+            .Sessions => {
+                let u = range.group_sessions.lookup_str(k) ?? 0
+                covered_u = sat_add_u64(covered_u, u)
+                u.to_f64()
             }
         }
         if !(val > 0.0) { continue }
-        covered = add_finite_cost(covered, val)
+        covered_f = add_finite_cost(covered_f, val)
         segs.push(ShareSegment {
             weight: val,
             color: palette.key_colors.lookup_str(k) ?? OTHER_RGB,
@@ -428,8 +471,37 @@ pub fn build_share_segments(
     } else {
         0
     }
-    let other_attributed = if extra_count > 0 && group_sum > covered { group_sum - covered } else { 0.0 }
-    let unattributed = unattributed_remainder(denom, group_sum, kind)
+    let other_attributed: f64 = if extra_count == 0 {
+        0.0
+    } else {
+        match kind {
+            .Tokens => {
+                let vs = range.group_tokens.values_view()
+                let gsum: u64 = 0
+                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
+                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+            }
+            .Messages => {
+                let vs = range.group_messages.values_view()
+                let gsum: u64 = 0
+                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
+                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+            }
+            .Sessions => {
+                let vs = range.group_sessions.values_view()
+                let gsum: u64 = 0
+                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
+                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+            }
+            .Cost => {
+                let vs = range.group_cost.values_view()
+                let gsum: f64 = 0.0
+                for i in 0..vs.len { gsum = add_finite_cost(gsum, vs[i]) }
+                if gsum > covered_f { gsum - covered_f } else { 0.0 }
+            }
+        }
+    }
+    let unattributed = range_unattributed_remainder(range, kind)
     let rest = add_finite_cost(other_attributed, unattributed)
     if rest > 0.0 {
         let lbl = if extra_count > 0 && unattributed > 0.0 {
@@ -601,8 +673,48 @@ pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> 
         }
     }
 
-    // Distribute remainder by largest fractional part among non-clamped positive entries.
+    // Iteratively distribute any large `deficit` (e.g. f64 ULP rounding gap at huge `total_cells`)
+    // proportionally across eligible non-clamped entries until `deficit < pos_count` or no whole
+    // proportional units remain, preserving exact symmetry for equal weights up to `u64::MAX`.
     let deficit = total_cells - used
+    let eligible_norm_sum: f64 = 0.0
+    for i in 0..n {
+        let w = weights[i]
+        if !clamped_min[i] && std.f64.is_finite(w) && w > 0.0 {
+            eligible_norm_sum += w / max_w
+        }
+    }
+    let prop_sum = if eligible_norm_sum > 0.0 { eligible_norm_sum } else { norm_sum }
+    let use_eligible_only = eligible_norm_sum > 0.0
+    while deficit >= pos_count && prop_sum > 0.0 {
+        let df = deficit.to_f64()
+        let added_round: u64 = 0
+        for i in 0..n {
+            let w = weights[i]
+            if !std.f64.is_finite(w) || !(w > 0.0) { continue }
+            if use_eligible_only && clamped_min[i] { continue }
+            let share = (w / max_w) / prop_sum
+            let exact = share * df
+            let fl = std.f64.floor(exact)
+            let add: u64 = if !(fl > 0.0) {
+                0
+            } else if fl >= df {
+                deficit - added_round
+            } else {
+                let u = fl.to_u64()
+                if u > deficit - added_round { deficit - added_round } else { u }
+            }
+            if add > 0 {
+                out[i] += add
+                added_round += add
+            }
+            fracs[i] = exact - fl
+        }
+        if added_round == 0 { break }
+        deficit -= added_round
+    }
+
+    // Distribute remaining single-cell deficit by largest fractional part among non-clamped entries.
     while deficit > 0 {
         let best_i: Option<u64> = .None
         let best_f: f64 = -1.0
@@ -617,19 +729,17 @@ pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> 
             fracs[idx] = -1.0
             deficit -= 1
         } else {
-            // Remaining deficit (e.g. f64 ULP gap at huge total_cells or all min-clamped):
-            // award in O(1) to the largest positive weight.
-            let max_i: u64 = 0
-            let max_v: f64 = -1.0
+            // Round-robin any residual across positive entries sorted by weight (or largest weight).
+            let awarded = false
             for i in 0..n {
-                let w = if std.f64.is_finite(weights[i]) && weights[i] > 0.0 { weights[i] } else { -1.0 }
-                if w > max_v {
-                    max_v = w
-                    max_i = i
+                if deficit == 0 { break }
+                if std.f64.is_finite(weights[i]) && weights[i] > 0.0 {
+                    out[i] += 1
+                    deficit -= 1
+                    awarded = true
                 }
             }
-            out[max_i] += deficit
-            deficit = 0
+            if !awarded { break }
         }
     }
     out

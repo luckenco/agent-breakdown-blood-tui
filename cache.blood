@@ -1,6 +1,6 @@
 namespace agent_breakdown_blood_tui
 
-pub const CACHE_VERSION: u64 = 4
+pub const CACHE_VERSION: u64 = 5
 
 @derive(Eq, std.Json)
 pub struct CachedFileKey {

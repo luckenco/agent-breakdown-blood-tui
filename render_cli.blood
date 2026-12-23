@@ -135,10 +135,6 @@ pub fn render_cli_once_ascii(
     lines.push("Last ${days} days: ${tok_s} tokens | ${sess_s} sessions | ${msg_s} msgs | ${cost_s} api-eq")
 
     let (rows_all, total) = group_entries_for_kind(range, kind)
-    let group_sum: f64 = 0.0
-    for i in 0..rows_all.len() {
-        group_sum = add_finite_cost(group_sum, rows_all[i].value)
-    }
     let swatches: Vec<str> = []
     for i in 0..palette.ordered_keys.len() {
         let k = palette.ordered_keys[i].clone()
@@ -148,7 +144,7 @@ pub fn render_cli_once_ascii(
     }
     if rows_all.len() > palette.ordered_keys.len() {
         swatches.push("${ansi_fg(palette.other_color, "●")} other")
-    } else if unattributed_remainder(total, group_sum, kind) > 0.0 {
+    } else if range_unattributed_remainder(range, kind) > 0.0 {
         swatches.push("${ansi_fg(palette.other_color, "●")} unattributed")
     }
     if !swatches.is_empty() {
