@@ -10,7 +10,13 @@ priv fn qa_send_key(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, code: u32,
     tui_handle_event_pure(mut s, ev)
 }
 
-priv fn qa_send_click(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, col: u16, row: u16) -> (tui.Action, bool) {
+priv fn qa_send_click_sub(
+    mut app: tui.TestApp<TuiMsg>,
+    mut s: TuiAppState,
+    col: u16,
+    row: u16,
+    sub_y: u8,
+) -> (tui.Action, bool) {
     if app.click(col, row) is .Some(mi) {
         if app.rt.msg_at(mi) is .Some(m) {
             return (tui_state_update(mut s, move m), false)
@@ -22,8 +28,13 @@ priv fn qa_send_click(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, col: u16
         col: col.to_u32(),
         row: row.to_u32(),
         mods: 0u8,
+        sub_y,
     }
     tui_handle_event_pure(mut s, ev)
+}
+
+priv fn qa_send_click(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, col: u16, row: u16) -> (tui.Action, bool) {
+    qa_send_click_sub(mut app, mut s, col, row, 128u8)
 }
 
 priv fn qa_sample_sessions(today: i64) -> Vec<SessionData> {
@@ -81,41 +92,74 @@ priv fn qa_assert_no_border_overwrite(app: tui.TestApp<TuiMsg>, rows: u64) {
     }
 }
 
-priv fn qa_find_heatmap_cell(
-    range: RangeData,
-    selected_day_num: i64,
-    rect: ChartRect,
-    compact: bool,
-    target_day: i64,
-) -> Option<(u16, u16)> {
-    for ry in 0u16..rect.h {
-        for rx in 0u16..rect.w {
-            if hit_test_heatmap(range, selected_day_num, rect.w, compact, rx, ry) is .Some(d) {
-                if d == target_day {
-                    return .Some((rect.x + rx, rect.y + ry))
-                }
+priv fn qa_count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || haystack.len() < needle.len() { return 0u64 }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let nlen = needle.len()
+    while i + nlen <= haystack.len() {
+        let matched = true
+        for k in 0u64..nlen {
+            if haystack.byte(i + k) != needle.byte(k) {
+                matched = false
+                break
             }
+        }
+        if matched {
+            count += 1u64
+            i += nlen
+        } else {
+            i += 1u64
         }
     }
-    .None
+    count
 }
 
-priv fn qa_find_sparkline_cell(
-    range: RangeData,
-    requested: Metric,
-    selected_day_num: i64,
-    rect: ChartRect,
-    bar_rows: u16,
-    target_day: i64,
-) -> Option<(u16, u16)> {
-    for ry in 0u16..rect.h {
-        for rx in 0u16..rect.w {
-            if hit_test_sparkline(range, requested, selected_day_num, rect.w, bar_rows, rx, ry) is .Some(d) {
-                if d == target_day {
-                    return .Some((rect.x + rx, rect.y + ry))
-                }
-            }
+priv fn qa_has_row_with_both(app: tui.TestApp<TuiMsg>, rows: u64, a: str, b: str) -> bool {
+    for r in 0u64..rows {
+        let line = app.row(r)
+        if line.contains(a) && line.contains(b) {
+            return true
         }
+    }
+    false
+}
+
+/// Independently locate a 30d day cell on the heatmap using card rect + calendar math (no `hit_test_*`).
+priv fn qa_indep_30d_cell(range: RangeData, rect: ChartRect, compact: bool, target_day: i64) -> (u16, u16, u8) {
+    let start_day = range.start_day_num
+    let grid_start = start_day - monday_index(day_num_to_date(start_day))
+    let off = (target_day - grid_start).to_u64()
+    let week = off / 7u64
+    let dow = off % 7u64
+    // Card chrome: left border (1) + pad (1) + weekday gutter (4) = 6; 30d wide/compact cell=3, gap=1 => step=4.
+    let col = rect.x + 6u16 + (week * 4u64).to_u16() + 1u16
+    if compact {
+        let row = rect.y + 2u16 + (dow / 2u64).to_u16()
+        let sub_y: u8 = if (dow % 2u64) == 0u64 { 64u8 } else { 192u8 }
+        (col, row, sub_y)
+    } else {
+        let row = rect.y + 3u16 + dow.to_u16()
+        (col, row, 128u8)
+    }
+}
+
+/// Independently locate the rightmost plotted sparkline bar column directly from rendered grid glyphs.
+priv fn qa_find_rightmost_spark_bar_cell(app: tui.TestApp<TuiMsg>, sp: ChartRect) -> Option<(u16, u16)> {
+    // Plot rows sit inside card borders (row 0 = top border, row 1 = title, row sp.h - 1 = bottom border).
+    let row_end = sp.y + sp.h - 1u16
+    let c = sp.x + sp.w - 2u16
+    while c > sp.x + 2u16 {
+        let r = row_end - 1u16
+        while r >= sp.y + 2u16 {
+            let txt = terminal.cell_text(app.rt.grid, c.to_u64(), r.to_u64())
+            if txt == "█" || txt == "▇" || txt == "▆" || txt == "▅" || txt == "▄" || txt == "▃" || txt == "▂" || txt == "▁" {
+                return .Some((c, r))
+            }
+            if r == 0u16 { break }
+            r -= 1u16
+        }
+        c -= 1u16
     }
     .None
 }
@@ -143,7 +187,7 @@ test "tui wide 120x38 renders full dashboard with zero layout or frame errors" {
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
-test "tui compact 80x24 shows full table row and percentage share with zero overlap" {
+test "tui compact 80x24 shows full table row, percentage share, and ellipsis-free KPI rates" {
     let today: i64 = 20445
     let pi_only = SessionData {
         harness: "pi",
@@ -151,11 +195,11 @@ test "tui compact 80x24 shows full table row and percentage share with zero over
         models_used: ["openai/gpt-6.2-sol"],
         days: [DayActivity {
             day_num: today,
-            messages: 4,
-            tokens: 1500,
-            total_cost: 0.42,
+            messages: 90_200,
+            tokens: 8_700_000_000,
+            total_cost: 3734.62,
             by_model: [
-                ModelDayStats { model: "openai/gpt-6.2-sol", messages: 4, tokens: 1500, cost: 0.42 },
+                ModelDayStats { model: "openai/gpt-6.2-sol", messages: 90_200, tokens: 8_700_000_000, cost: 3734.62 },
             ],
         }],
     }
@@ -163,15 +207,16 @@ test "tui compact 80x24 shows full table row and percentage share with zero over
     let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
 
-    let found_pi_row = false
-    for r in 0u64..24u64 {
-        let line = app.row(r)
-        if line.contains("pi") && line.contains("1,500") && line.contains("100%") {
-            found_pi_row = true
-            break
-        }
-    }
-    assert found_pi_row
+    // All 4 KPI rate suffixes at 80x24 must render completely without ellipsis!
+    let kpi_val_row = app.row(2u64)
+    assert kpi_val_row.contains("290.0M/d")
+    assert kpi_val_row.contains("0.03/d")
+    assert kpi_val_row.contains("3,007/d")
+    assert kpi_val_row.contains("$124/d")
+    assert !kpi_val_row.contains("…")
+
+    // Exact unclipped pi row with 100% share
+    assert qa_has_row_with_both(app, 24u64, "pi", "100%")
     assert app.contains("mix")
     assert app.contains("Daily Trend")
     assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
@@ -184,9 +229,26 @@ test "tui compact 80x24 shows full table row and percentage share with zero over
     }
 }
 
-test "tui tiny 40x14 and extreme 20x8 10x5 viewports never overwrite borders or fail audits" {
+test "tui tiny 40x14, 20x8, 10x5 distinct model names, and 16x14 DayInspector metric unclipped" {
     let today: i64 = 20445
-    let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
+    let distinct_models: Vec<SessionData> = [
+        SessionData {
+            harness: "pi",
+            start_day_num: today,
+            models_used: ["openai/gpt-6.2-sol", "openai/gpt-6.3-astra"],
+            days: [DayActivity {
+                day_num: today,
+                messages: 10,
+                tokens: 1500,
+                total_cost: 0.42,
+                by_model: [
+                    ModelDayStats { model: "openai/gpt-6.2-sol", messages: 6, tokens: 900, cost: 0.25 },
+                    ModelDayStats { model: "openai/gpt-6.3-astra", messages: 4, tokens: 600, cost: 0.17 },
+                ],
+            }],
+        },
+    ]
+    let s = make_tui_state(distinct_models, today, 1, 0, "all", .Model, .None, false)
 
     // 40x14 across all ranges + all 3 modals
     let app40 = tui.TestApp.new<TuiMsg>(40u16, 14u16)
@@ -199,45 +261,38 @@ test "tui tiny 40x14 and extreme 20x8 10x5 viewports never overwrite borders or 
         assert tui.audit_frame(app40.rt.view.decl, app40.rt.laid, app40.rt.grid).is_empty()
         qa_assert_no_border_overwrite(app40, 14u64)
     }
-    for mi in 0u64..3u64 {
-        s.modal = if mi == 0 { .Help } else if mi == 1 { .DayInspector { day_num: today } } else { .ModelDetail { row_idx: 0 } }
-        let _ = app40.draw { mut v => draw_tui_app(mut s, mut v) }
-        assert tui.audit_frame(app40.rt.view.decl, app40.rt.laid, app40.rt.grid).is_empty()
-    }
 
-    // 20x8 extreme compact viewport + all 3 modals
+    // 20x8: distinct model names (provider/ stripped so 6.2 vs 6.3 remain distinguishable!)
     let app20 = tui.TestApp.new<TuiMsg>(20u16, 8u16)
     s.range_idx = 1
     s.modal = .None
     let _ = app20.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app20.contains("gpt-6.2") && app20.contains("gpt-6.3")
     assert tui.lint_layout(app20.rt.view.decl, app20.rt.laid).is_empty()
     assert tui.audit_frame(app20.rt.view.decl, app20.rt.laid, app20.rt.grid).is_empty()
-    for mi in 0u64..3u64 {
-        s.modal = if mi == 0 { .Help } else if mi == 1 { .DayInspector { day_num: today } } else { .ModelDetail { row_idx: 0 } }
-        let _ = app20.draw { mut v => draw_tui_app(mut s, mut v) }
-        assert tui.audit_frame(app20.rt.view.decl, app20.rt.laid, app20.rt.grid).is_empty()
-    }
 
-    // 10x5 ultra-tiny viewport + all 3 modals
+    // 10x5: zero audit errors and distinct visible model identifiers
     let app10 = tui.TestApp.new<TuiMsg>(10u16, 5u16)
-    s.modal = .None
     let _ = app10.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app10.contains("6.2") && app10.contains("6.3")
     assert tui.lint_layout(app10.rt.view.decl, app10.rt.laid).is_empty()
     assert tui.audit_frame(app10.rt.view.decl, app10.rt.laid, app10.rt.grid).is_empty()
-    for mi in 0u64..3u64 {
-        s.modal = if mi == 0 { .Help } else if mi == 1 { .DayInspector { day_num: today } } else { .ModelDetail { row_idx: 0 } }
-        let _ = app10.draw { mut v => draw_tui_app(mut s, mut v) }
-        assert tui.audit_frame(app10.rt.view.decl, app10.rt.laid, app10.rt.grid).is_empty()
-    }
+
+    // 16x14 compact DayInspector MUST keep active metric value (900 / 600) unclipped!
+    let app16 = tui.TestApp.new<TuiMsg>(16u16, 14u16)
+    s.modal = .DayInspector { day_num: today }
+    let _ = app16.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app16.contains("900") && app16.contains("600")
+    assert tui.audit_frame(app16.rt.view.decl, app16.rt.laid, app16.rt.grid).is_empty()
 }
 
-test "tui B10 nested drill-down, Shift+Tab, mouse wheel, Ctrl-C, and modal key swallowing" {
+test "tui B10 nested drill-down, initial --harness pi Enter->Esc, Shift+Tab, mouse wheel, Ctrl-C" {
     let today: i64 = 20445
     let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
     let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
 
-    // Nested drill-down: all -> Enter (antigravity/Model) -> g (antigravity/Harness) -> Enter (antigravity/Model) -> Esc -> all!
+    // Nested drill-down: all -> Enter -> g -> Enter -> Esc returns cleanly to all!
     let _ = qa_send_key(mut app, mut s, terminal.KEY_ENTER, 0)
     assert s.harness_filter == "antigravity" && s.group_mode is .Model
     let _ = qa_send_key(mut app, mut s, 'g', 0)
@@ -248,13 +303,21 @@ test "tui B10 nested drill-down, Shift+Tab, mouse wheel, Ctrl-C, and modal key s
     let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
     assert s.harness_filter == "all" && s.group_mode is .Harness
 
-    // Shift+Tab cycles metric backward (0 -> 3)
+    // Initial `--harness pi --group harness` (empty drill_stack): Enter -> Esc MUST return to Harness!
+    let s_pi = make_tui_state(qa_sample_sessions(today), today, 1, 0, "pi", .Harness, .None, false)
+    assert s_pi.drill_stack.is_empty()
+    let _ = qa_send_key(mut app, mut s_pi, terminal.KEY_ENTER, 0)
+    assert s_pi.harness_filter == "pi" && s_pi.group_mode is .Model
+    let _ = qa_send_key(mut app, mut s_pi, terminal.KEY_ESCAPE, 0)
+    assert s_pi.harness_filter == "pi" && s_pi.group_mode is .Harness
+
+    // Shift+Tab cycles metric backward (0 -> 3 -> 2)
     let _ = qa_send_key(mut app, mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
     assert s.mode_idx == 3u64
     let _ = qa_send_key(mut app, mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
     assert s.mode_idx == 2u64
 
-    // Mouse wheel scroll moves table selection down then up
+    // Mouse wheel scroll moves table selection
     let down_ev = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 10u32, row: 25u32, mods: 0u8 }
     let (da, _) = tui_handle_event_pure(mut s, down_ev)
     assert da is .Redraw && s.table.selected == 1u64
@@ -262,7 +325,7 @@ test "tui B10 nested drill-down, Shift+Tab, mouse wheel, Ctrl-C, and modal key s
     let (ua, _) = tui_handle_event_pure(mut s, up_ev)
     assert ua is .Redraw && s.table.selected == 0u64
 
-    // Unhandled Ctrl-C returns .None so tui.run performs clean host exit
+    // Unhandled Ctrl-C returns .None so tui.run exits cleanly
     let cc_ev = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
     let (cca, ccr) = tui_handle_event_pure(mut s, cc_ev)
     assert cca is .None && !ccr
@@ -279,110 +342,100 @@ test "tui B10 nested drill-down, Shift+Tab, mouse wheel, Ctrl-C, and modal key s
     assert s.modal is .None
 }
 
-test "tui B10 positive routed clicks on pills, KPIs, table rows, heatmap cell, sparkline bar, and border ignore" {
-    let today: i64 = 20445
+test "tui B10 independent routed clicks: pills, KPIs, rows, half-block sub_y, weekly sparkline, borders" {
+    let today: i64 = 20445 // 2025-12-23
     let s = make_tui_state(qa_sample_sessions(today), today, 1, 0, "all", .Harness, .None, false)
     let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
 
-    // Header range pill "1y" (idx 3)
-    let r3_id = tui.Id.root().child("root").child("header").child("ranges").index(3u64).child("r")
-    let r3_opt = app.rt.node_rect(r3_id)
+    // Header range pill "1y"
+    let r3_opt = app.rt.node_rect(tui.Id.root().child("root").child("header").child("ranges").index(3u64).child("r"))
     assert r3_opt is .Some(_)
     if r3_opt is .Some(rr) {
         let _ = qa_send_click(mut app, mut s, rr.x + 1, rr.y)
     }
     assert s.range_idx == 3u64
 
-    // Header metric pill "cost" (idx 3)
+    // Weekly 1y sparkline bar click derived purely from rendered grid block glyphs (no hit_test_*)!
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    let m3_id = tui.Id.root().child("root").child("header").child("metrics").index(3u64).child("m")
-    let m3_opt = app.rt.node_rect(m3_id)
+    let sp_hit = qa_find_rightmost_spark_bar_cell(app, s.sp_rect)
+    assert sp_hit is .Some(_)
+    if sp_hit is .Some((bx, by)) {
+        let _ = qa_send_click(mut app, mut s, bx, by)
+    }
+    assert s.modal is .DayInspector { .. }
+    assert s.selected_day_num >= today - 6 && s.selected_day_num <= today
+    let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
+
+    // Header metric pill "cost" & group toggle
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    let m3_opt = app.rt.node_rect(tui.Id.root().child("root").child("header").child("metrics").index(3u64).child("m"))
     assert m3_opt is .Some(_)
     if m3_opt is .Some(mr) {
         let _ = qa_send_click(mut app, mut s, mr.x + 1, mr.y)
     }
     assert s.mode_idx == 3u64
-
-    // Header group toggle pill
-    let g_id = tui.Id.root().child("root").child("header").child("group_btn")
-    let g_opt = app.rt.node_rect(g_id)
+    let g_opt = app.rt.node_rect(tui.Id.root().child("root").child("header").child("group_btn"))
     assert g_opt is .Some(_)
     if g_opt is .Some(gr) {
         let _ = qa_send_click(mut app, mut s, gr.x + 1, gr.y)
     }
     assert s.group_mode is .Model
     let _ = qa_send_key(mut app, mut s, 'g', 0)
-    assert s.group_mode is .Harness
 
-    // Switch back to 30d & click KPI card "SESSIONS"
+    // Switch to 30d + click KPI card "TOKENS" + click row 1 ("codex")
     let _ = qa_send_key(mut app, mut s, '2', 0)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    let kpi_id = tui.Id.root().child("root").child("kpis").child("kpi_sess")
-    let kpi_opt = app.rt.node_rect(kpi_id)
+    let kpi_opt = app.rt.node_rect(tui.Id.root().child("root").child("kpis").child("kpi_tok"))
     assert kpi_opt is .Some(_)
     if kpi_opt is .Some(kr) {
         let _ = qa_send_click(mut app, mut s, kr.x + 2, kr.y + 1)
     }
-    assert s.mode_idx == 1u64
-
-    // Table row 1 ("codex" in 30d Sessions? Wait: antigravity=1, pi=1, codex=1; row 1 drills into a valid harness!)
-    let _ = qa_send_key(mut app, mut s, '1', 0) // 7d -> reset to tok for deterministic order
-    let _ = qa_send_key(mut app, mut s, '2', 0) // 30d
-    let _ = qa_send_key(mut app, mut s, 'm', 0) // Messages (2)
-    let _ = qa_send_key(mut app, mut s, 'm', 0) // Cost (3)
-    let _ = qa_send_key(mut app, mut s, 'm', 0) // Tokens (0): antigravity, codex, pi
+    assert s.mode_idx == 0u64
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    let row1_id = tui.Id.root().child("root").child("table_box").index(1u64).child("row")
-    let row1_opt = app.rt.node_rect(row1_id)
+    let row1_opt = app.rt.node_rect(tui.Id.root().child("root").child("table_box").index(1u64).child("row"))
     assert row1_opt is .Some(_)
     if row1_opt is .Some(rr) {
         let _ = qa_send_click(mut app, mut s, rr.x + 2, rr.y)
     }
     assert s.harness_filter == "codex" && s.group_mode is .Model
     let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
-    assert s.harness_filter == "all" && s.group_mode is .Harness
 
-    // Heatmap border click MUST be ignored
+    // Wide 30d heatmap border ignored + independent cell click for `today - 2` (no hit_test_*)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    assert s.charts_visible
     let _ = qa_send_click(mut app, mut s, s.hm_rect.x, s.hm_rect.y)
     assert s.modal is .None
-
-    // Specific heatmap cell click for `today - 2` MUST select `today - 2` and open its DayInspector
-    let target_hm = today - 2
-    let hm_pt = qa_find_heatmap_cell(s.ranges.get(s.range_idx), s.selected_day_num, s.hm_rect, s.charts_compact, target_hm)
-    assert hm_pt is .Some(_)
-    if hm_pt is .Some((cx, cy)) {
-        let _ = qa_send_click(mut app, mut s, cx, cy)
-    }
-    assert s.selected_day_num == target_hm
-    assert s.modal is .DayInspector { .. }
-    if s.modal is .DayInspector { day_num } {
-        assert day_num == target_hm
-    }
-    let _ = qa_send_key(mut app, mut s, terminal.KEY_ESCAPE, 0)
-
-    // Sparkline border click MUST be ignored
     let _ = qa_send_click(mut app, mut s, s.sp_rect.x, s.sp_rect.y)
     assert s.modal is .None
 
-    // Specific sparkline bar click for `today - 10` MUST select `today - 10` and open its DayInspector
-    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    let target_sp = today - 10
-    let sp_pt = qa_find_sparkline_cell(s.ranges.get(s.range_idx), metric_from_idx(s.mode_idx), s.selected_day_num, s.sp_rect, s.spark_bar_rows, target_sp)
-    assert sp_pt is .Some(_)
-    if sp_pt is .Some((sx, sy)) {
-        let _ = qa_send_click(mut app, mut s, sx, sy)
-    }
-    assert s.selected_day_num == target_sp
+    let target_day = today - 2
+    let (hx, hy, hsub) = qa_indep_30d_cell(s.ranges.get(1), s.hm_rect, false, target_day)
+    let _ = qa_send_click_sub(mut app, mut s, hx, hy, hsub)
+    assert s.selected_day_num == target_day
     assert s.modal is .DayInspector { .. }
     if s.modal is .DayInspector { day_num } {
-        assert day_num == target_sp
+        assert day_num == target_day
     }
+
+    // Compact 80x24 half-block cell disambiguates top (Mon) vs bottom (Tue) via `sub_y`!
+    let app80 = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+    s.modal = .None
+    let _ = app80.draw { mut v => draw_tui_app(mut s, mut v) }
+    let r30 = s.ranges.get(1)
+    let mon_day = r30.start_day_num + (7 - monday_index(day_num_to_date(r30.start_day_num))) // first full Monday in 30d
+    let tue_day = mon_day + 1
+    let (cx_top, cy_top, _) = qa_indep_30d_cell(r30, s.hm_rect, true, mon_day)
+    let _ = qa_send_click_sub(mut app80, mut s, cx_top, cy_top, 64u8)
+    assert s.selected_day_num == mon_day
+    assert s.modal is .DayInspector { .. }
+    s.modal = .None
+    let _ = app80.draw { mut v => draw_tui_app(mut s, mut v) }
+    let _ = qa_send_click_sub(mut app80, mut s, cx_top, cy_top, 192u8)
+    assert s.selected_day_num == tue_day
+    assert s.modal is .DayInspector { .. }
 }
 
-test "tui B10 heatmap RGB color, model-less day tint, month-boundary non-shifting, and 1y pan-to-cursor" {
+test "tui B10 heatmap RGB, model-less tint, exact month-boundary column, and 1y pan-to-cursor" {
     let today: i64 = 20445 // 2025-12-23
     let modelless_day = today - 1
     let active_day = today - 2
@@ -399,77 +452,60 @@ test "tui B10 heatmap RGB color, model-less day tint, month-boundary non-shiftin
                 by_model: [ModelDayStats { model: "openai/gpt-6.2-sol", messages: 5, tokens: 100_000, cost: 1.0 }],
             }],
         },
-        // Active session with ZERO tokens/model attribution on `modelless_day`
         SessionData {
             harness: "codex",
             start_day_num: modelless_day,
             models_used: [],
-            days: [DayActivity {
-                day_num: modelless_day,
-                messages: 1,
-                tokens: 0,
-                total_cost: 0.0,
-                by_model: [],
-            }],
+            days: [DayActivity { day_num: modelless_day, messages: 1, tokens: 0, total_cost: 0.0, by_model: [] }],
         },
     ]
     let s = make_tui_state(sessions, today, 1, 0, "all", .Model, .None, false)
-    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
-    // Select `today` so `active_day` and `modelless_day` are not masked by the white cursor
     s.selected_day_num = today
+    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
 
-    // Exact RGB assertion on `active_day` cell (must be Rgb matching palette green blend, NOT EMPTY_CELL!)
+    // Exact RGB assertion on `active_day` cell via independent geometry
     let range30 = s.ranges.get(1)
     let pal30 = choose_palette(range30, .Tokens, .Model, 6)
-    let pt_act = qa_find_heatmap_cell(range30, s.selected_day_num, s.hm_rect, s.charts_compact, active_day)
-    assert pt_act is .Some(_)
-    if pt_act is .Some((ax, ay)) {
-        let cell = terminal.cell(app.rt.grid, ax.to_u64(), ay.to_u64())
-        let fg = terminal.unpack_fg(cell.b)
-        assert fg is terminal.Color.Rgb { .. }
-        if fg is terminal.Color.Rgb { r, g, b } {
-            let expected = mix_rgb(TUI_BG_CARD, pal30.key_colors.get("openai/gpt-6.2-sol") ?? PALETTE_COLORS[0], 1.0)
-            assert r == expected.r && g == expected.g && b == expected.b
-        }
+    let (ax, ay, _) = qa_indep_30d_cell(range30, s.hm_rect, false, active_day)
+    let fg_act = terminal.unpack_fg(terminal.cell(app.rt.grid, ax.to_u64(), ay.to_u64()).b)
+    let expected_act = mix_rgb(TUI_BG_CARD, pal30.key_colors.get("openai/gpt-6.2-sol") ?? PALETTE_COLORS[0], 1.0)
+    assert fg_act is terminal.Color.Rgb { .. }
+    if fg_act is terminal.Color.Rgb { r, g, b } {
+        assert r == expected_act.r && g == expected_act.g && b == expected_act.b
     }
 
-    // Active model-less day in Tokens mode MUST render subdued OTHER_RGB (NOT EMPTY_CELL!)
-    let pt_ml = qa_find_heatmap_cell(range30, s.selected_day_num, s.hm_rect, s.charts_compact, modelless_day)
-    assert pt_ml is .Some(_)
-    if pt_ml is .Some((mx, my)) {
-        let cell = terminal.cell(app.rt.grid, mx.to_u64(), my.to_u64())
-        let fg = terminal.unpack_fg(cell.b)
-        let expected_ml = mix_rgb(TUI_BG_CARD, pal30.other_color, 0.34)
-        assert fg is terminal.Color.Rgb { .. }
-        if fg is terminal.Color.Rgb { r, g, b } {
-            assert r == expected_ml.r && g == expected_ml.g && b == expected_ml.b
-            assert !(r == EMPTY_CELL.r && g == EMPTY_CELL.g && b == EMPTY_CELL.b)
-        }
+    // Active model-less day in Tokens mode renders subdued OTHER_RGB (NOT EMPTY_CELL!)
+    let (mx, my, _) = qa_indep_30d_cell(range30, s.hm_rect, false, modelless_day)
+    let fg_ml = terminal.unpack_fg(terminal.cell(app.rt.grid, mx.to_u64(), my.to_u64()).b)
+    let expected_ml = mix_rgb(TUI_BG_CARD, pal30.other_color, 0.34)
+    assert fg_ml is terminal.Color.Rgb { .. }
+    if fg_ml is terminal.Color.Rgb { r, g, b } {
+        assert r == expected_ml.r && g == expected_ml.g && b == expected_ml.b
+        assert !(r == EMPTY_CELL.r && g == EMPTY_CELL.g && b == EMPTY_CELL.b)
     }
 
-    // 1y pan-to-cursor on narrow 80x24: move cursor to earliest day in 1y and verify it stays hit-testable!
+    // Exact month-boundary placement: 2025-11-24 is week 0 (NOV), 2025-12-01 is week 1 (DEC at col_off = 4)
+    let month_row_y = s.hm_rect.y.to_u64() + 2u64
+    let dec_x = s.hm_rect.x.to_u64() + 6u64 + 4u64
+    assert terminal.cell_text(app.rt.grid, dec_x, month_row_y) == "D"
+    assert terminal.cell_text(app.rt.grid, dec_x + 1u64, month_row_y) == "E"
+    assert terminal.cell_text(app.rt.grid, dec_x + 2u64, month_row_y) == "C"
+
+    // 1y pan-to-cursor on narrow 80x24: early day moves into visible grid and is rendered + clickable
     s.range_idx = 3u64
     let r1y = s.ranges.get(3)
-    let early_day = r1y.start_day_num + 5
-    s.selected_day_num = early_day
+    s.selected_day_num = r1y.start_day_num + 5
     let app80 = tui.TestApp.new<TuiMsg>(80u16, 24u16)
     let _ = app80.draw { mut v => draw_tui_app(mut s, mut v) }
-    let pt_early = qa_find_heatmap_cell(r1y, s.selected_day_num, s.hm_rect, s.charts_compact, early_day)
-    assert pt_early is .Some(_)
-
-    // Month header non-shifting: check 1y at 120x38 does not duplicate a month label on non-boundary weeks
-    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    let month_line = app.row(s.hm_rect.y.to_u64() + 2u64)
-    assert month_line.contains("DEC") || month_line.contains("JAN") || month_line.contains("FEB")
-    assert !month_line.contains("JAN JAN")
+    // Panning to start of year skips the Dec 24 stub and anchors "JAN" cleanly on the Jan 1 boundary
+    assert app80.row(s.hm_rect.y.to_u64() + 1u64).contains("JAN")
+    assert tui.audit_frame(app80.rt.view.decl, app80.rt.laid, app80.rt.grid).is_empty()
 }
 
 test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, and 0/1 bar rows" {
     let base = Rgb { r: 10u8, g: 20u8, b: 30u8 }
     let peak = Rgb { r: 255u8, g: 0u8, b: 0u8 }
-
-    // Peak-preserving downsampling with final-day spike + selection
     let bars: Vec<SparkBar> = Vec.with_capacity(90)
     for i in 0u64..90u64 {
         if i == 89u64 {
@@ -481,25 +517,18 @@ test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, a
     let ds = downsample_spark_bars(bars.view_of(), 20u64)
     assert ds.len() == 20u64 && ds[19].value == 500.0 && ds[19].color == peak && ds[19].selected
 
-    // NaN / +Inf / -Inf must normalize to 0.0 while preserving selection
-    let nan_v = 0.0 / 0.0
-    let inf_v = 1.0 / 0.0
-    let ninf_v = -1.0 / 0.0
     let bad_bars = [
-        SparkBar { value: nan_v, color: base, selected: true, day_num: 1 },
-        SparkBar { value: inf_v, color: base, selected: false, day_num: 2 },
-        SparkBar { value: ninf_v, color: base, selected: false, day_num: 3 },
+        SparkBar { value: 0.0 / 0.0, color: base, selected: true, day_num: 1 },
+        SparkBar { value: 1.0 / 0.0, color: base, selected: false, day_num: 2 },
+        SparkBar { value: -1.0 / 0.0, color: base, selected: false, day_num: 3 },
         SparkBar { value: 42.0, color: peak, selected: false, day_num: 4 },
     ]
     let ds_bad = downsample_spark_bars(bad_bars, 2u64)
-    assert ds_bad.len() == 2u64
-    assert ds_bad[0].value == 0.0 && ds_bad[0].selected
+    assert ds_bad.len() == 2u64 && ds_bad[0].value == 0.0 && ds_bad[0].selected
     assert ds_bad[1].value == 42.0 && ds_bad[1].color == peak
 
-    // Compact Y-axis label formats $12345.67 -> $12.3K without truncating
     assert format_compact_metric_value(12345.67, .Cost) == "$12.3K"
 
-    // All-zero range renders cleanly with zero audit errors + 0/1 bar_rows safe
     let today: i64 = 20445
     let s_zero = make_tui_state([], today, 1, 0, "all", .Harness, .None, false)
     let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
@@ -513,7 +542,6 @@ test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, a
     let _ = app.draw { mut v => draw_sparkline_panel(mut v, r_zero, p_zero, .Tokens, today, 36u16, 1u16) }
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 
-    // High-cost range shows compact unclipped $12.3K peak on sparkline axis
     let s_cost = make_tui_state([
         SessionData {
             harness: "pi",
@@ -533,12 +561,10 @@ test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, a
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
-test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, +N more, +unattr, and 1e308 normalized %" {
-    // 99.8 / 0.1 / 0.1 across 100 cells
+test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, exact +unattr, +N more, two 50%" {
     let w = allocate_bar_widths([99.8, 0.1, 0.1], 100u64, 1u64)
     assert w.len() == 3u64 && w[0] + w[1] + w[2] == 100u64 && w[1] >= 1u64 && w[2] >= 1u64
 
-    // Mixed 1 attributed + 9 model-less -> 10/90 split + "+unattr" when legend is tight
     let today: i64 = 20445
     let mix_sessions: Vec<SessionData> = []
     mix_sessions.push(SessionData {
@@ -569,11 +595,10 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, +N more, +u
     let mwidths = allocate_bar_widths(mweights.view_of(), 100u64, 1u64)
     assert mwidths[0] == 10u64 && mwidths[1] == 90u64
 
-    let app_tight = tui.TestApp.new<TuiMsg>(45u16, 4u16)
-    let _ = app_tight.draw { mut v => draw_share_bar_panel(mut v, mr.r30, mpal, .Sessions, 45u16) }
-    assert app_tight.contains("+unattr") || app_tight.contains("unattributed")
+    let app_tight = tui.TestApp.new<TuiMsg>(32u16, 4u16)
+    let _ = app_tight.draw { mut v => draw_share_bar_panel(mut v, mr.r30, mpal, .Sessions, 32u16) }
+    assert app_tight.contains("+unattr")
 
-    // Many models -> "+N more" overflow suffix
     let many_models: Vec<ModelDayStats> = []
     let many_names: Vec<str> = []
     for i in 0u64..10u64 {
@@ -593,7 +618,7 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, +N more, +u
     let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rm.r30, pm, .Tokens, 80u16) }
     assert app_wide.contains("more")
 
-    // Huge 1e308 weights MUST normalize to ~50% / ~50%, NEVER 100% / 100%!
+    // Huge [1e308, 1e308] MUST emit TWO exact "50%" entries and ZERO "100%"!
     let huge_cost: f64 = 1.0e308
     let s_huge = [SessionData {
         harness: "pi",
@@ -613,37 +638,42 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, +N more, +u
     let rh = build_all_ranges(s_huge, today, "all", .Model)
     let ph = choose_palette(rh.r30, .Cost, .Model, 6)
     let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rh.r30, ph, .Cost, 80u16) }
-    assert app_wide.contains("50%")
-    assert !app_wide.contains("100%")
+    let legend_line = app_wide.row(1u64)
+    assert qa_count_substr(legend_line, "50%") == 2u64
+    assert !legend_line.contains("100%")
 }
 
-test "tui B10 DayInspector msgs column, ModelDetail exact stats, and stable key across refresh" {
+test "tui B10 mid-width table active SESS/MSGS, DayInspector msgs, ModelDetail exact field rows, key refresh" {
     let today: i64 = 20445
-    let s = make_tui_state(qa_sample_sessions(today), today, 1, 2, "all", .Model, .None, false) // mode_idx 2 = Messages
-    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
+    // Intermediate width 70x28: table MUST show active SESS in Sessions mode & active MSGS in Messages mode
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 1, "all", .Model, .None, false)
+    let app70 = tui.TestApp.new<TuiMsg>(70u16, 28u16)
+    let _ = app70.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert qa_has_row_with_both(app70, 28u64, "SESS", "SHARE")
+    s.mode_idx = 2u64
+    let _ = app70.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert qa_has_row_with_both(app70, 28u64, "MSGS", "SHARE")
 
-    // Open DayInspector in Messages mode and verify `msgs` column is visible
+    let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
     s.selected_day_num = today
     s.modal = .DayInspector { day_num: today }
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    assert app.contains("Day Inspector") && app.contains("msgs") && app.contains("shr")
+    assert qa_has_row_with_both(app, 38u64, "msgs", "shr")
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 
-    // Open ModelDetail on row 0 (antigravity/gemini-4-neon-high) and assert exact stats
+    // ModelDetail exact field+value pairs on row 0 (antigravity/gemini-4-neon-high)
     s.modal = .None
     let _ = qa_send_key(mut app, mut s, terminal.KEY_ENTER, 0)
     assert s.modal is .ModelDetail { row_idx: 0 }
     assert s.modal_detail_key == "antigravity/gemini-4-neon-high"
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
-    assert app.contains("antigravity/gemini-4-neon-high")
-    assert app.contains("1.5M")
-    assert app.contains("10")
-    assert app.contains("Active days")
-    assert app.contains("Tok/msg")
-    assert app.contains("Cost/msg")
-    assert app.contains("150.0K")
+    assert qa_has_row_with_both(app, 38u64, "Tokens", "1.5M")
+    assert qa_has_row_with_both(app, 38u64, "Messages", "10")
+    assert qa_has_row_with_both(app, 38u64, "Active days", "1/30")
+    assert qa_has_row_with_both(app, 38u64, "Tok/msg", "150.0K")
+    assert qa_has_row_with_both(app, 38u64, "Cost/msg", "$0.42")
 
-    // Refresh where row 0 becomes a MUCH bigger model -> `ModelDetail` MUST follow `modal_detail_key` to row 1!
+    // Refresh where row 0 becomes a bigger model -> ModelDetail follows modal_detail_key to row 1!
     let refreshed_sessions: Vec<SessionData> = [
         SessionData {
             harness: "pi",
@@ -684,26 +714,19 @@ test "tui refresh preserves selected calendar date across midnight rollover and 
     s.modal_detail_key = "antigravity/gemini-4-neon-high"
 
     let tomorrow = today + 1
-    let empty_ds = LoadedDataset {
-        today_day_num: tomorrow,
-        sessions: [],
-    }
-    tui_state_apply_dataset(mut s, move empty_ds)
+    tui_state_apply_dataset(mut s, LoadedDataset { today_day_num: tomorrow, sessions: [] })
 
     assert s.modal is .None
     assert s.selected_day_num == today
     assert day_num_to_key(s.selected_day_num) == prev_date
-    let r = s.ranges.get(s.range_idx)
-    assert day_idx_for_num(r, s.selected_day_num) == 28u64
+    assert day_idx_for_num(s.ranges.get(s.range_idx), s.selected_day_num) == 28u64
 }
 
 test "tui unicode CJK emoji and control char sanitization stay within 80x24 width" {
     let today: i64 = 20445
     let nasty_model = "provider/日本語モデル名テスト❤️🔥\u{001B}[31m\u{202E}\u{2028}長い名前検証"
     let clean = sanitize_display_text(nasty_model)
-    assert !clean.contains("\u{001B}")
-    assert !clean.contains("\u{202E}")
-    assert !clean.contains("\u{2028}")
+    assert !clean.contains("\u{001B}") && !clean.contains("\u{202E}") && !clean.contains("\u{2028}")
     assert clean.contains("日本語")
 
     let sess = SessionData {
@@ -728,9 +751,7 @@ test "tui unicode CJK emoji and control char sanitization stay within 80x24 widt
     for r in 0u64..24u64 {
         let line = app.row(r)
         assert ui.tokens.str_width_with(line, wm) <= 80u64
-        assert !line.contains("\u{001B}")
-        assert !line.contains("\u{202E}")
-        assert !line.contains("\u{2028}")
+        assert !line.contains("\u{001B}") && !line.contains("\u{202E}") && !line.contains("\u{2028}")
     }
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }

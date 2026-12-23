@@ -180,6 +180,8 @@ priv fn compute_heatmap_geometry(
 
 /// Coordinate-aware hit-test for `draw_heatmap_panel`.
 /// `(rel_col, rel_row)` are 0-based coordinates relative to the card's outer top-left `(x, y)`.
+/// `sub_y` (`0..=255`, from `terminal.Event.Mouse.sub_y`, default `128`) disambiguates top vs
+/// bottom day in compact half-block (`▀`) cells when both are in range (`<= 128` -> top, `> 128` -> bottom).
 /// Returns `.None` for borders, padding, title/month/legend rows, weekday labels, gaps, and
 /// out-of-range cells; returns `.Some(day_num)` for valid in-range calendar cells.
 pub fn hit_test_heatmap(
@@ -189,6 +191,7 @@ pub fn hit_test_heatmap(
     compact: bool,
     rel_col: u16,
     rel_row: u16,
+    sub_y: u8 = 128u8,
 ) -> Option<i64> {
     if range.days.is_empty() { return .None }
     let g = compute_heatmap_geometry(range, selected_day_num, avail_cols, compact)
@@ -216,15 +219,14 @@ pub fn hit_test_heatmap(
     let r_top = (rp * 2).to_i64()
     let r_bot = r_top + 1
     let top_d = g.grid_start + (w.to_i64() * 7) + r_top
-    if top_d >= g.start_day && top_d <= g.end_day {
-        return .Some(top_d)
+    let top_ok = top_d >= g.start_day && top_d <= g.end_day
+    let bot_d = g.grid_start + (w.to_i64() * 7) + r_bot
+    let bot_ok = r_bot < 7 && bot_d >= g.start_day && bot_d <= g.end_day
+    if top_ok && bot_ok {
+        return if sub_y > 128u8 { .Some(bot_d) } else { .Some(top_d) }
     }
-    if r_bot < 7 {
-        let bot_d = g.grid_start + (w.to_i64() * 7) + r_bot
-        if bot_d >= g.start_day && bot_d <= g.end_day {
-            return .Some(bot_d)
-        }
-    }
+    if top_ok { return .Some(top_d) }
+    if bot_ok { return .Some(bot_d) }
     .None
 }
 

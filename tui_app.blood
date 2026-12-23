@@ -383,9 +383,9 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             s.table.select(idx, rows.len(), s.table_view_rows)
             if s.group_mode is .Harness {
                 let target_harness = rows[idx].key.clone()
-                // Push parent context only when actually narrowing to a new harness; re-entering
-                // the same filtered harness after toggling `g` preserves original drill-back history.
-                if s.harness_filter != target_harness {
+                // Push parent context when stack is empty or narrowing to a new harness; only
+                // suppress pushing when re-entering an already-drilled harness after toggling `g`.
+                if s.drill_stack.is_empty() || s.harness_filter != target_harness {
                     s.drill_stack.push(DrillFrame {
                         harness_filter: s.harness_filter.clone(),
                         group_mode: s.group_mode,
@@ -526,7 +526,7 @@ pub fn tui_handle_event_pure(mut s: TuiAppState, ev: terminal.Event) -> (tui.Act
         if s.table.handle_key(ev, n, s.table_view_rows) {
             return (.Redraw, false)
         }
-    } else if ev is terminal.Event.Mouse { kind, button, col, row, .. } {
+    } else if ev is terminal.Event.Mouse { kind, button, col, row, sub_y, .. } {
         if !(s.modal is .None) { return (.None, false) }
         if kind == terminal.MOUSE_SCROLL_UP {
             let n = tui_state_row_count(s)
@@ -539,7 +539,7 @@ pub fn tui_handle_event_pure(mut s: TuiAppState, ev: terminal.Event) -> (tui.Act
             if s.hm_rect.contains(col, row) {
                 let rel_c = (col - s.hm_rect.x.to_u32()).to_u16()
                 let rel_r = (row - s.hm_rect.y.to_u32()).to_u16()
-                if hit_test_heatmap(range, s.selected_day_num, s.hm_rect.w, s.charts_compact, rel_c, rel_r) is .Some(day_num) {
+                if hit_test_heatmap(range, s.selected_day_num, s.hm_rect.w, s.charts_compact, rel_c, rel_r, sub_y) is .Some(day_num) {
                     s.selected_day_num = day_num
                     s.modal = .DayInspector { day_num }
                     s.status_msg = ""
@@ -851,6 +851,25 @@ priv fn draw_breakdown_table(
             }
         }
 
+        // Precompute visible row keys once so narrow viewports can strip redundant `provider/`
+        // prefixes via `swatch_label` without losing disambiguation between colliding short names.
+        let all_row_keys: Vec<str> = Vec.with_capacity(rows_all.len())
+        for r_i in 0..rows_all.len() {
+            all_row_keys.push(rows_all[r_i].key.clone())
+        }
+        let non_name_cols: u64 = (if tiny { 0u64 } else { 2u64 }) + (tbl_pad_x.to_u64() * 2) + (if vw < 18 { 0u64 } else { 3u64 }) + if show_all_cols {
+            7 + 8 + 9 + 9 + 6 + 5
+        } else if show_mid_cols {
+            9 + 9 + 6 + 3
+        } else if show_compact_cols {
+            8 + 5 + 2
+        } else if show_share_only {
+            4 + (if vw < 24 { 0u64 } else { 1u64 })
+        } else {
+            0u64
+        }
+        let name_budget: u64 = if vw.to_u64() > non_name_cols { vw.to_u64() - non_name_cols } else { 4u64 }
+
         // Rows (`TableState` owns keyboard selection; rows stay non-focusable so Enter always
         // activates `s.table.selected` while mouse clicks still route via `on_click`).
         let (first, end) = s.table.visible_bounds(rows_all.len(), s.table_view_rows)
@@ -866,7 +885,12 @@ priv fn draw_breakdown_table(
             let sel = i == s.table.selected
             let row_bg = if sel { sel_bg } else { card_bg }
             let prefix = if sel { "▸" } else { " " }
-            let safe_k = sanitize_display_text(k)
+            let full_k = sanitize_display_text(k)
+            let safe_k = if ui.tokens.str_width_with(full_k, v.width_method) > name_budget {
+                sanitize_display_text(swatch_label(k, all_row_keys.view_of()))
+            } else {
+                full_k
+            }
 
             v.indexed(i) { v =>
                 v.row_keyed("row", width: .Fill, height: .fixed(1), background: row_bg, gap: if vw < 24 { 0u8 } else { 1u8 }, clip: true) { v =>

@@ -238,11 +238,57 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
             } else {
                 // Full 5-col table (>= 60 cols) shows sess + msgs + tok + api-eq + shr.
                 // Mid 4-col table (50..59 cols) ALWAYS includes the active metric (`msgs` in Messages mode).
-                // Compact 2-col table (< 50 cols) shows active metric + shr.
+                // Compact table (< 50 cols) dynamically budgets width from `inner_w`: drops `shr`
+                // and bullet before clipping the active metric, and strips provider prefix when narrow.
                 let all_cols = inner_w >= 60
                 let mid_cols = !all_cols && inner_w >= 50
                 let show_hdr = list_slots >= 3
                 let data_slots = if show_hdr { list_slots - 1 } else { list_slots }
+
+                let truncated = rows.len() > data_slots
+                let show_n: u64 = if truncated {
+                    if data_slots > 1 { data_slots - 1 } else { data_slots }
+                } else {
+                    rows.len()
+                }
+
+                // Collect all day keys once for narrow `swatch_label` disambiguation.
+                let all_day_keys: Vec<str> = Vec.with_capacity(rows.len())
+                for ki in 0..rows.len() {
+                    all_day_keys.push(rows[ki].key.clone())
+                }
+
+                // Dynamic compact-mode column widths so active metric value is never clipped even at 16x14.
+                let compact_val_hdr = if inner_w < 16 {
+                    match kind {
+                        .Tokens => "tok"
+                        .Sessions => "ses"
+                        .Messages => "msg"
+                        .Cost => "cst"
+                    }
+                } else if kind is .Messages {
+                    "msgs"
+                } else {
+                    metric_short_label(kind)
+                }
+                let max_compact_val_w: u64 = ui.tokens.str_width_with(compact_val_hdr, v.width_method)
+                for vi in 0..show_n {
+                    let vs = format_compact_metric_value(rows[vi].sort_val, kind)
+                    let vw_i = ui.tokens.str_width_with(vs, v.width_method)
+                    if vw_i > max_compact_val_w { max_compact_val_w = vw_i }
+                }
+                let compact_dot_w: u64 = if inner_w >= 12 { 2 } else { 0 }
+                let max_val_budget: u64 = if inner_w > compact_dot_w + 3 {
+                    inner_w - compact_dot_w - 3
+                } else if inner_w > 1 {
+                    inner_w - 1
+                } else {
+                    inner_w
+                }
+                let compact_val_w: u64 = if max_compact_val_w <= max_val_budget { max_compact_val_w } else { max_val_budget }
+                let compact_show_shr = inner_w >= compact_dot_w + 4 + 1 + compact_val_w + 5
+                let compact_fixed = compact_dot_w + 1 + compact_val_w + (if compact_show_shr { 5 } else { 0 })
+                let compact_name_w: u64 = if inner_w > compact_fixed { inner_w - compact_fixed } else { 0 }
 
                 if show_hdr {
                     if all_cols {
@@ -279,23 +325,20 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
                             }
                         }
                     } else {
-                        let val_hdr = if kind is .Messages { "msgs" } else { metric_short_label(kind) }
-                        let val_w: u64 = if inner_w >= 26 { 9 } else { 6 }
-                        let fixed = 2 + (val_w + 1) + 5
-                        let name_w = if inner_w > fixed { inner_w - fixed } else { 4 }
+                        let dot_pad = if compact_dot_w == 2 { "  " } else { "" }
                         v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
-                            v.span("  ${pad_right_cols(group_label(s.group_mode), name_w, v.width_method)}", .{ foreground: muted, background: bg })
-                            v.span(" ${pad_left_cols(val_hdr, val_w, v.width_method)}", .{ foreground: metric_col, background: bg, bold: true })
-                            v.span(" ${pad_left_cols("shr", 4, v.width_method)}", .{ foreground: muted, background: bg })
+                            if compact_name_w > 0 {
+                                v.span("${dot_pad}${pad_right_cols(group_label(s.group_mode), compact_name_w, v.width_method)}", .{ foreground: muted, background: bg })
+                                v.span(" ", .{ foreground: muted, background: bg })
+                            } else if compact_dot_w == 2 {
+                                v.span(dot_pad, .{ foreground: muted, background: bg })
+                            }
+                            v.span(pad_left_cols(compact_val_hdr, compact_val_w, v.width_method), .{ foreground: metric_col, background: bg, bold: true })
+                            if compact_show_shr {
+                                v.span(" ${pad_left_cols("shr", 4, v.width_method)}", .{ foreground: muted, background: bg })
+                            }
                         }
                     }
-                }
-
-                let truncated = rows.len() > data_slots
-                let show_n: u64 = if truncated {
-                    if data_slots > 1 { data_slots - 1 } else { data_slots }
-                } else {
-                    rows.len()
                 }
 
                 for i in 0..show_n {
@@ -305,8 +348,8 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
                     let pct_str = "${pct}%"
 
                     v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
-                        v.span("● ", .{ foreground: tui_rgb(rgb), background: bg })
                         if all_cols {
+                            v.span("● ", .{ foreground: tui_rgb(rgb), background: bg })
                             let name_w = if inner_w > 38 { inner_w - 38 } else { 6 }
                             v.span(pad_right_cols(r.key, name_w, v.width_method), .{ foreground: primary, background: bg })
                             v.span(" ${pad_left_cols(format_count(r.sessions), 5, v.width_method)}", .{ foreground: if kind is .Sessions { primary } else { lbl }, background: bg, bold: kind is .Sessions })
@@ -315,6 +358,7 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
                             v.span(" ${pad_left_cols(format_usd(r.cost), 9, v.width_method)}", .{ foreground: if r.cost > 0.0 { cost_col } else { muted }, background: bg, bold: kind is .Cost })
                             v.span(" ${pad_left_cols(pct_str, 4, v.width_method)}", .{ foreground: muted, background: bg })
                         } else if mid_cols {
+                            v.span("● ", .{ foreground: tui_rgb(rgb), background: bg })
                             if kind is .Messages {
                                 let name_w = if inner_w > 32 { inner_w - 32 } else { 6 }
                                 v.span(pad_right_cols(r.key, name_w, v.width_method), .{ foreground: primary, background: bg })
@@ -331,12 +375,23 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
                                 v.span(" ${pad_left_cols(pct_str, 4, v.width_method)}", .{ foreground: muted, background: bg })
                             }
                         } else {
-                            let val_w: u64 = if inner_w >= 26 { 9 } else { 6 }
-                            let fixed = 2 + (val_w + 1) + 5
-                            let name_w = if inner_w > fixed { inner_w - fixed } else { 4 }
-                            v.span(pad_right_cols(r.key, name_w, v.width_method), .{ foreground: primary, background: bg })
-                            v.span(" ${pad_left_cols(format_compact_metric_value(r.sort_val, kind), val_w, v.width_method)}", .{ foreground: primary, background: bg, bold: true })
-                            v.span(" ${pad_left_cols(pct_str, 4, v.width_method)}", .{ foreground: muted, background: bg })
+                            if compact_dot_w == 2 {
+                                v.span("● ", .{ foreground: tui_rgb(rgb), background: bg })
+                            }
+                            if compact_name_w > 0 {
+                                let key_clean = sanitize_display_text(r.key)
+                                let disp_key = if ui.tokens.str_width_with(key_clean, v.width_method) > compact_name_w {
+                                    swatch_label(r.key, all_day_keys.view_of())
+                                } else {
+                                    r.key.clone()
+                                }
+                                v.span(pad_right_cols(disp_key, compact_name_w, v.width_method), .{ foreground: primary, background: bg })
+                                v.span(" ", .{ foreground: primary, background: bg })
+                            }
+                            v.span(pad_left_cols(format_compact_metric_value(r.sort_val, kind), compact_val_w, v.width_method), .{ foreground: primary, background: bg, bold: true })
+                            if compact_show_shr {
+                                v.span(" ${pad_left_cols(pct_str, 4, v.width_method)}", .{ foreground: muted, background: bg })
+                            }
                         }
                     }
                 }
