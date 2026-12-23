@@ -520,11 +520,15 @@ test "CLI argument parsing and aggregation fallback match spec" {
     assert o2.group_mode is .Model
     assert o2.sessions_dir is .Some(_)
 
-    // Reject missing/flag-like value for --harness and --sessions-dir
+    // Reject missing/flag-like value for --harness and --sessions-dir and unknown flags
     let (e3, _) = parse_cli_args(["--harness", "--once"])
     assert e3 is .Some(_)
     let (e4, _) = parse_cli_args(["--sessions-dir", "--once"])
     assert e4 is .Some(_)
+    let (e5, _) = parse_cli_args(["--png", "out.png"])
+    assert e5 is .Some(_)
+    let (e6, _) = parse_cli_args(["--kitty"])
+    assert e6 is .Some(_)
 
     // Metric fallback: cost (0) -> tokens (0) -> messages (5)
     let today: i64 = 20445
@@ -545,4 +549,263 @@ test "CLI argument parsing and aggregation fallback match spec" {
     assert gm.kind is .Messages
     assert ranges.r7.sessions == 1
     assert ranges.r7.total_messages == 5
+}
+
+priv fn dispatch_test_key(mut app: tui.TestApp<TuiMsg>, mut state: TuiAppState, code: u32, mods: u8) -> tui.Action {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    if app.press(code, mods) is .Some(mi) {
+        if app.rt.msg_at(mi) is .Some(m) {
+            return tui_state_update(mut state, move m)
+        }
+    }
+    let (act, _) = tui_handle_event_pure(mut state, ev)
+    act
+}
+
+test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click isolation, and ModelDetail refresh clamp" {
+    let today: i64 = 20445
+    let s1 = SessionData {
+        harness: "antigravity",
+        start_day_num: today,
+        models_used: ["antigravity/m1"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 10,
+            tokens: 250_000,
+            total_cost: 1.50,
+            by_model: [ModelDayStats { model: "antigravity/m1", messages: 10, tokens: 250_000, cost: 1.50 }],
+        }],
+    }
+    let s2 = SessionData {
+        harness: "pi",
+        start_day_num: today - 1,
+        models_used: ["openai/m2", "openai/m3"],
+        days: [DayActivity {
+            day_num: today - 1,
+            messages: 6,
+            tokens: 80_000,
+            total_cost: 0.50,
+            by_model: [
+                ModelDayStats { model: "openai/m2", messages: 4, tokens: 60_000, cost: 0.35 },
+                ModelDayStats { model: "openai/m3", messages: 2, tokens: 20_000, cost: 0.15 },
+            ],
+        }],
+    }
+    let state = make_tui_state([s1, s2], today, 1, 0, "all", .Harness, .None, false)
+    let app = tui.TestApp.new<TuiMsg>(100u16, 28u16)
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+
+    // B1: Down selects row 1 (pi); routed Enter MUST activate row 1 (pi), NOT row 0 (antigravity)!
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.table.selected == 1
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.harness_filter == "pi" && state.group_mode is .Model
+
+    // B1: Tab switches metric without focus drift; Down->Enter opens ModelDetail for row 1 (openai/m3)
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_TAB, 0)
+    assert state.mode_idx == 1
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_DOWN, 0)
+    assert state.table.selected == 1
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert state.modal is .ModelDetail { row_idx: 1 }
+
+    // B2: ModelDetail modal is visibly rendered and swallows background clicks/messages
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    assert app.contains("Detail:") && app.contains("Esc: close")
+    let prev_range = state.range_idx
+    let _ = tui_state_update(mut state, .SetRange { idx: 3 })
+    assert state.range_idx == prev_range
+    let _ = tui_state_update(mut state, .SetMetric { idx: 3 })
+    assert state.mode_idx == 1
+
+    // B2: Refresh shrinking row list clamps stale ModelDetail; empty rows closes modal
+    let ds_shrunk = LoadedDataset {
+        sessions: [SessionData {
+            harness: "pi",
+            start_day_num: today,
+            models_used: ["openai/only"],
+            days: [DayActivity {
+                day_num: today,
+                messages: 1,
+                tokens: 1000,
+                total_cost: 0.01,
+                by_model: [ModelDayStats { model: "openai/only", messages: 1, tokens: 1000, cost: 0.01 }],
+            }],
+        }],
+        today_day_num: today,
+    }
+    tui_state_apply_dataset(mut state, move ds_shrunk)
+    assert state.modal is .ModelDetail { row_idx: 0 }
+    tui_state_apply_dataset(mut state, LoadedDataset { sessions: [], today_day_num: today })
+    assert state.modal is .None
+
+    // B2: Help modal renders visibly and swallows background keys until Esc
+    let _ = dispatch_test_key(mut app, mut state, '?', terminal.MOD_SHIFT)
+    assert state.modal is .Help
+    let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
+    assert app.contains("Keybindings")
+    let _ = dispatch_test_key(mut app, mut state, '1', 0)
+    assert state.range_idx == prev_range
+    let _ = dispatch_test_key(mut app, mut state, terminal.KEY_ESCAPE, 0)
+    assert state.modal is .None
+}
+
+test "B4 regression: zstd stream exceeding aggregate output cap returns false" {
+    provide { std.sys.MemFs } {
+        let plain = std.bytes.Bytes.with_capacity(512)
+        for _ in 0..20u64 {
+            plain.push_str("{\"type\":\"message\",\"text\":\"hello world\"}\n")
+        }
+        let zst_bytes = std.compress.zstd.compress(plain.view_of())
+        let p = "/tmp/capped.jsonl.zst"
+        let _ = std.sys.Fs.make_dir_all("/tmp") catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.write(p, zst_bytes)?
+
+        let seen_ok: u64 = 0
+        let ok_big = for_each_line_file_capped(p, 4096) { _ => seen_ok += 1 }
+        assert ok_big && seen_ok == 20
+
+        let seen_capped: u64 = 0
+        let ok_small = for_each_line_file_capped(p, 64) { _ => seen_capped += 1 }
+        assert !ok_small
+    }
+}
+
+test "B5 regression: valid-header incomplete cache JSON is rejected instead of returning empty hit" {
+    provide { std.sys.MemFs } {
+        let cpath = "/cache/incomplete.json"
+        let _ = std.sys.Fs.make_dir_all("/cache") catch { std.sys.IoError { .. } => {} }
+        // Header + pi_deps present, but pi_sessions omitted!
+        let incomplete = "{\"version\":4,\"tz_sig\":\"0:0:\",\"pricing_sig\":\"1:2\",\"pi_deps\":[{\"path\":\"/p\",\"mtime_ns\":1,\"size\":2}]}"
+        std.sys.Fs.write_atomic(cpath, incomplete)?
+        let loaded = load_cache_index(cpath, "0:0:", "1:2")
+        assert loaded.pi_deps.is_empty()
+    }
+}
+
+test "B6 regression: Hamilton allocation handles huge weights, u64::MAX width, nonfinite, and infeasible min" {
+    // Huge weights (1e308 + 1e308) would overflow naive f64 sum; normalized sum handles cleanly.
+    let w_huge = allocate_bar_widths([1e308, 1e308], 100, 1)
+    assert w_huge.len() == 2 && w_huge[0] == 50 && w_huge[1] == 50
+
+    // Non-finite and non-positive weights ignored cleanly.
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let w_nf = allocate_bar_widths([nan, inf, -5.0, 25.0, 75.0], 100, 1)
+    assert w_nf.len() == 5 && w_nf[0] == 0 && w_nf[1] == 0 && w_nf[2] == 0 && w_nf[3] == 25 && w_nf[4] == 75
+
+    // Extreme total_cells == u64::MAX must never overflow or hang.
+    let w_max = allocate_bar_widths([1.0, 1.0], std.u64.MAX, 4)
+    assert w_max.len() == 2
+    assert w_max[0] == std.u64.MAX - w_max[1]
+
+    // Infeasible min_cells > total_cells falls back cleanly and sums to total_cells.
+    let w_infeas = allocate_bar_widths([1.0, 2.0, 3.0], 5, 10)
+    assert w_infeas.len() == 3 && w_infeas[0] + w_infeas[1] + w_infeas[2] == 5
+}
+
+test "B7 regression: floating-point cost summation dust does not create phantom unattributed share" {
+    let today: i64 = 20445
+    let s = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["m/a", "m/b", "m/c"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 3,
+            tokens: 300,
+            total_cost: 0.1 + 0.2 + 0.3,
+            by_model: [
+                ModelDayStats { model: "m/a", messages: 1, tokens: 100, cost: 0.1 },
+                ModelDayStats { model: "m/b", messages: 1, tokens: 100, cost: 0.2 },
+                ModelDayStats { model: "m/c", messages: 1, tokens: 100, cost: 0.3 },
+            ],
+        }],
+    }
+    let ranges = build_all_ranges([s], today, "all", .Model)
+    let pal = choose_palette(ranges.r7, .Cost, .Model, 6)
+    let segs = build_share_segments(ranges.r7, pal, .Cost)
+    assert segs.len() == 3
+    for i in 0..segs.len() {
+        assert segs[i].label != "unattributed"
+    }
+    let cli = render_cli_once_ascii(ranges, 0, 3, "all", .Model, 96)
+    assert !cli.contains("unattributed")
+}
+
+test "B8 regression: sparkline downsampling handles zero width, peaks, selected non-peak, and uneven buckets" {
+    let c0 = PALETTE_COLORS[0]
+    let c1 = PALETTE_COLORS[1]
+    let c2 = PALETTE_COLORS[2]
+    let bars = [
+        SparkBar { value: 10.0, color: c0, selected: false },
+        SparkBar { value: 100.0, color: c1, selected: false },
+        SparkBar { value: 5.0, color: c0, selected: true },
+        SparkBar { value: 20.0, color: c2, selected: false },
+        SparkBar { value: 50.0, color: c2, selected: false },
+    ]
+    assert downsample_spark_bars(bars, 0).is_empty()
+    assert downsample_spark_bars([], 10).is_empty()
+
+    // 5 bars -> 2 uneven buckets: [0..3) has peak 100 (c1) + selected=true from idx 2; [3..5) has peak 50 (c2).
+    let ds = downsample_spark_bars(bars, 2)
+    assert ds.len() == 2
+    assert ds[0].value == 100.0 && ds[0].color == c1 && ds[0].selected
+    assert ds[1].value == 50.0 && ds[1].color == c2 && !ds[1].selected
+}
+
+priv fn make_tzif_v2_footer(posix_tz: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // v1 header (44 bytes) + 1 dummy ttinfo (6 bytes) + 1 abbrev byte ('\0')
+    w.push_bytes("TZif")
+    w.push_u8('2')
+    for _ in 0u64..15u64 { w.push_u8(0u8) }
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(1u32)
+    w.push_u32_be(1u32)
+    w.push_u32_be(0u32)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    // v2 header (44 bytes) + 1 dummy ttinfo (6 bytes) + 1 abbrev byte ('\0')
+    w.push_bytes("TZif")
+    w.push_u8('2')
+    for _ in 0u64..15u64 { w.push_u8(0u8) }
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(1u32)
+    w.push_u32_be(1u32)
+    w.push_u32_be(0u32)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    // Footer: \n<posix_tz>\n
+    w.push_u8('\n')
+    w.push_bytes(posix_tz)
+    w.push_u8('\n')
+    w.into_vec()
+}
+
+test "B9 regression: DST spring-forward gap shifts forward (before offset) and fall-back fold uses earlier offset" {
+    let ny = time.TimeZone.parse(make_tzif_v2_footer("EST5EDT,M3.2.0,M11.1.0"))?
+    // 2026-03-08 02:30:00 America/New_York is in spring-forward gap (EST=-5 -> EDT=-4).
+    // JS shifts forward using before (-5h) => 07:30:00Z (= 03:30:00 EDT, same calendar day!).
+    let gap_ms = parse_iso_to_ms_in_tz("2026-03-08 02:30:00", ny) ?? 0
+    let expected_gap_ms = parse_iso_to_ms("2026-03-08T07:30:00Z") ?? 0
+    assert gap_ms == expected_gap_ms
+    assert day_num_to_key(ms_to_local_day_num(ny, gap_ms)) == "2026-03-08"
+
+    // 2026-11-01 01:30:00 America/New_York is in fall-back fold (EDT=-4 -> EST=-5).
+    // Earlier offset (-4h) => 05:30:00Z.
+    let fold_ms = parse_iso_to_ms_in_tz("2026-11-01 01:30:00", ny) ?? 0
+    let expected_fold_ms = parse_iso_to_ms("2026-11-01T05:30:00Z") ?? 0
+    assert fold_ms == expected_fold_ms
 }

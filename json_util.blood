@@ -127,11 +127,16 @@ priv fn feed_stream_lines(
     }
 }
 
+/// Maximum decompressed bytes permitted from a single `.zst` stream (512 MiB).
+pub const MAX_ZSTD_OUT_BYTES: u64 = 536_870_912
+
 /// Stream a plain `.jsonl` or zstd-compressed `.jsonl.zst` file line-by-line with bounded memory
-/// (`MAX_LINE_BYTES` = 64 MiB per line). Returns `false` on any I/O, zstd decompression error,
-/// or oversized line (> `MAX_LINE_BYTES`) so callers never cache truncated or failed reads.
-pub fn for_each_line_file(
+/// (`MAX_LINE_BYTES` = 64 MiB per line) and a bounded aggregate zstd output cap
+/// (`max_zstd_out`). Returns `false` on any I/O error, zstd decompression error, aggregate output
+/// cap violation, or oversized line so callers never cache truncated or failed reads.
+pub fn for_each_line_file_capped(
     path: str,
+    max_zstd_out: u64,
     on_line: |[u8]| -> () from { on_line },
 ) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
@@ -144,11 +149,12 @@ pub fn for_each_line_file(
 
     if path.ends_with(".zst") {
         let opts = std.compress.zstd.DecodeOptions {
-            max_out: std.u64.MAX,
+            max_out: max_zstd_out,
             max_window: 33_554_432,
             reject_large_window: false,
         }
         let dec = std.compress.zstd.Decoder.with_options(opts)
+        let total_out: u64 = 0
         loop {
             chunk_buf.clear()
             let n = std.sys.Fs.read_some(fd, mut chunk_buf) catch { std.sys.IoError { .. } => return false }
@@ -156,20 +162,22 @@ pub fn for_each_line_file(
             let slice = chunk_buf.view_of()
             let off: u64 = 0
             while off < slice.len {
-                let (consumed, _) = dec.drain_with(slice[off..slice.len], 262_144) { out_chunk =>
+                let (consumed, written) = dec.drain_with(slice[off..slice.len], 262_144) { out_chunk =>
                     feed_stream_lines(out_chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
                 } catch {
                     _ => return false
                 }
-                if consumed == 0 { return false }
+                if consumed == 0 || written > max_zstd_out - total_out { return false }
+                total_out += written
                 off += consumed
             }
         }
-        let _ = dec.finish_with { out_chunk =>
+        let fin_written = dec.finish_with { out_chunk =>
             feed_stream_lines(out_chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
         } catch {
             _ => return false
         }
+        if fin_written > max_zstd_out - total_out { return false }
     } else {
         loop {
             chunk_buf.clear()
@@ -183,6 +191,15 @@ pub fn for_each_line_file(
         flush_final_line(line_buf, on_line)
     }
     !had_oversized
+}
+
+/// Stream a plain `.jsonl` or zstd-compressed `.jsonl.zst` file line-by-line with the default
+/// 512 MiB aggregate zstd output cap.
+pub fn for_each_line_file(
+    path: str,
+    on_line: |[u8]| -> () from { on_line },
+) -> bool needs { std.sys.Fs } {
+    for_each_line_file_capped(path, MAX_ZSTD_OUT_BYTES, on_line)
 }
 
 priv fn flush_final_line(

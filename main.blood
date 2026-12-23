@@ -80,6 +80,8 @@ pub fn parse_cli_args(args: [str]) -> (Option<str>, CliOptions) {
             i += 1
             opts.sessions_dir = .Some(args[i].clone())
             opts.harness_filter = "pi"
+        } else {
+            return (.Some("unknown argument: ${arg}"), opts)
         }
         i += 1
     }
@@ -142,8 +144,9 @@ pub fn main() -> u8 {
 
         let ds = load_all_sessions(opts.sessions_dir, opts.no_cache)
 
-        // `--once` or `--ascii`: print exact CLI text/ANSI breakdown and exit cleanly.
-        if opts.once || opts.ascii_mode {
+        // `--once`, `--ascii`, or non-TTY stdin/stdout: print exact CLI text/ANSI breakdown and exit cleanly.
+        let interactive_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        if opts.once || opts.ascii_mode || !interactive_tty {
             let ranges = build_all_ranges(ds.sessions.view_of(), ds.today_day_num, opts.harness_filter, opts.group_mode)
             let out = render_cli_once_ascii(ranges, opts.range_idx, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
             return write_stdout_checked(out)

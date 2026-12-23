@@ -168,7 +168,7 @@ priv fn parse_iso_fallback_ms(s: str, tz: time.TimeZone) -> Option<i64> {
     let offset_secs: i64 = match tz.resolve_local(local_secs) {
         .Unique(z) => z.offset_secs.to_i64()
         .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64()
-        .Gap { after, .. } => after.offset_secs.to_i64()
+        .Gap { before, .. } => before.offset_secs.to_i64()
     }
     let utc_secs = local_secs - offset_secs
     .Some(utc_secs * 1000 + rem_ms)

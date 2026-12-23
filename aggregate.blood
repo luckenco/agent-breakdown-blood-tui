@@ -374,6 +374,21 @@ pub struct ShareSegment {
     pub label: str
 }
 
+/// Compute genuinely unattributed remainder for `kind`: integer metrics stay exact, while `.Cost`
+/// ignores IEEE-754 summation dust (e.g. `0.1 + 0.2 + 0.3 - 0.6`).
+pub fn unattributed_remainder(total: f64, group_sum: f64, kind: Metric) -> f64 {
+    if !std.f64.is_finite(total) || !std.f64.is_finite(group_sum) || !(total > group_sum) {
+        return 0.0
+    }
+    let diff = total - group_sum
+    if kind is .Cost {
+        let tol = total * 1e-9
+        let eps = if tol > 1e-12 { tol } else { 1e-12 }
+        if diff <= eps { return 0.0 }
+    }
+    diff
+}
+
 /// Build ordered stacked share segments using the unified denominator `max(sum(group_values), total)`
 /// so unattributed remainder (e.g. model-less sessions) is represented accurately.
 pub fn build_share_segments(
@@ -413,8 +428,8 @@ pub fn build_share_segments(
     } else {
         0
     }
-    let other_attributed = if group_sum > covered { group_sum - covered } else { 0.0 }
-    let unattributed = if denom > group_sum { denom - group_sum } else { 0.0 }
+    let other_attributed = if extra_count > 0 && group_sum > covered { group_sum - covered } else { 0.0 }
+    let unattributed = unattributed_remainder(denom, group_sum, kind)
     let rest = add_finite_cost(other_attributed, unattributed)
     if rest > 0.0 {
         let lbl = if extra_count > 0 && unattributed > 0.0 {
@@ -435,19 +450,31 @@ pub fn build_share_segments(
 
 /// Hamilton largest-remainder integer allocation: allocates `total_cells` across positive finite
 /// `weights`, ensuring each positive segment gets at least `min_cells` (when space permits),
-/// excluding min-clamped and zero-weight entries from remainder awards, and summing to `total_cells`.
+/// normalizing weights by max to prevent `f64` sum overflow, avoiding `u64` addition overflow even
+/// at `total_cells == u64::MAX`, and trimming in O(n^2) batch steps instead of O(excess).
 pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> Vec<u64> {
     let n = weights.len
     if n == 0 || total_cells == 0 { return [] }
-    let sum: f64 = 0.0
+    let max_w: f64 = 0.0
     let pos_count: u64 = 0
     for i in 0..n {
-        if std.f64.is_finite(weights[i]) && weights[i] > 0.0 {
-            sum = add_finite_cost(sum, weights[i])
+        let w = weights[i]
+        if std.f64.is_finite(w) && w > 0.0 {
+            if w > max_w { max_w = w }
             pos_count += 1
         }
     }
-    if !(sum > 0.0) || pos_count == 0 { return Vec.filled<u64>(n, 0) }
+    if !(max_w > 0.0) || pos_count == 0 { return Vec.filled<u64>(n, 0) }
+
+    // Normalize by max_w so every positive entry is in (0, 1] and sum never overflows f64.
+    let norm_sum: f64 = 0.0
+    for i in 0..n {
+        let w = weights[i]
+        if std.f64.is_finite(w) && w > 0.0 {
+            norm_sum += w / max_w
+        }
+    }
+    if !std.f64.is_finite(norm_sum) || !(norm_sum > 0.0) { return Vec.filled<u64>(n, 0) }
 
     // Overflow-safe feasibility check against positive entries only.
     let eff_min: u64 = if min_cells > 0 && pos_count <= total_cells / min_cells {
@@ -461,49 +488,122 @@ pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> 
     let fracs: Vec<f64> = Vec.filled<f64>(n, -1.0)
     let clamped_min: Vec<bool> = Vec.filled<bool>(n, false)
     let used: u64 = 0
+    let excess: u64 = 0
+    let total_f = total_cells.to_f64()
 
     for i in 0..n {
-        let w = if std.f64.is_finite(weights[i]) && weights[i] > 0.0 { weights[i] } else { 0.0 }
-        if !(w > 0.0) { continue }
-        let exact = (w / sum) * total_cells.to_f64()
-        let base = std.f64.floor(exact).to_u64()
-        if base < eff_min {
-            out[i] = eff_min
+        let w = weights[i]
+        if !std.f64.is_finite(w) || !(w > 0.0) { continue }
+        let share = (w / max_w) / norm_sum
+        let exact = share * total_f
+        let base: u64 = if !(exact > 0.0) {
+            0
+        } else if share >= 1.0 || exact >= total_f {
+            total_cells
+        } else {
+            let fl = std.f64.floor(exact)
+            if fl >= 18446744073709551616.0 { total_cells } else { fl.to_u64() }
+        }
+        let val: u64 = if base < eff_min {
             clamped_min[i] = true
             fracs[i] = -1.0
+            eff_min
         } else {
-            out[i] = base
-            fracs[i] = exact - base.to_f64()
+            fracs[i] = if share >= 1.0 { 0.0 } else { exact - base.to_f64() }
+            base
         }
-        used += out[i]
+        out[i] = val
+        let room = total_cells - used
+        if val > room {
+            excess = sat_add_u64(excess, val - room)
+            used = total_cells
+        } else {
+            used += val
+        }
     }
 
-    // Trim if min_cells pushed used over total_cells (never trim below eff_min if avoidable).
-    while used > total_cells {
-        let best_i: Option<u64> = .None
-        let best_w: u64 = 0
+    // Symmetric water-filling batch-trim of `excess` from entries above `eff_min` first, then
+    // from any positive entry. Runs in O(n^2) even for huge `excess` while preserving exact ties.
+    while excess > 0 {
+        let best_above: u64 = 0
+        let second_above: u64 = 0
+        let tie_count: u64 = 0
         for i in 0..n {
-            if out[i] > eff_min && out[i] > best_w {
-                best_w = out[i]
-                best_i = .Some(i)
+            if out[i] > eff_min {
+                let above = out[i] - eff_min
+                if above > best_above {
+                    second_above = best_above
+                    best_above = above
+                    tie_count = 1
+                } else if above == best_above {
+                    tie_count += 1
+                } else if above > second_above {
+                    second_above = above
+                }
             }
         }
-        if best_i is .Some(idx) {
-            out[idx] -= 1
-            used -= 1
-        } else {
-            let max_i: u64 = 0
-            for i in 1..n {
-                if out[i] > out[max_i] { max_i = i }
+        if tie_count > 0 {
+            let drop_each = best_above - second_above
+            let per_tie = excess / tie_count
+            if per_tie == 0 {
+                for i in 0..n {
+                    if excess == 0 { break }
+                    if out[i] > eff_min && (out[i] - eff_min) == best_above {
+                        out[i] -= 1
+                        excess -= 1
+                    }
+                }
+            } else {
+                let take = if drop_each < per_tie { drop_each } else { per_tie }
+                for i in 0..n {
+                    if out[i] > eff_min && (out[i] - eff_min) == best_above {
+                        out[i] -= take
+                        excess -= take
+                    }
+                }
             }
-            if out[max_i] == 0 { break }
-            out[max_i] -= 1
-            used -= 1
+        } else {
+            let best_v: u64 = 0
+            let second_v: u64 = 0
+            let vt_count: u64 = 0
+            for i in 0..n {
+                let v = out[i]
+                if v > best_v {
+                    second_v = best_v
+                    best_v = v
+                    vt_count = 1
+                } else if v == best_v && v > 0 {
+                    vt_count += 1
+                } else if v > second_v {
+                    second_v = v
+                }
+            }
+            if best_v == 0 || vt_count == 0 { break }
+            let drop_each = best_v - second_v
+            let per_tie = excess / vt_count
+            if per_tie == 0 {
+                for i in 0..n {
+                    if excess == 0 { break }
+                    if out[i] == best_v {
+                        out[i] -= 1
+                        excess -= 1
+                    }
+                }
+            } else {
+                let take = if drop_each < per_tie { drop_each } else { per_tie }
+                for i in 0..n {
+                    if out[i] == best_v {
+                        out[i] -= take
+                        excess -= take
+                    }
+                }
+            }
         }
     }
 
     // Distribute remainder by largest fractional part among non-clamped positive entries.
-    while used < total_cells {
+    let deficit = total_cells - used
+    while deficit > 0 {
         let best_i: Option<u64> = .None
         let best_f: f64 = -1.0
         for i in 0..n {
@@ -515,19 +615,21 @@ pub fn allocate_bar_widths(weights: [f64], total_cells: u64, min_cells: u64) -> 
         if best_i is .Some(idx) {
             out[idx] += 1
             fracs[idx] = -1.0
-            used += 1
+            deficit -= 1
         } else {
+            // Remaining deficit (e.g. f64 ULP gap at huge total_cells or all min-clamped):
+            // award in O(1) to the largest positive weight.
             let max_i: u64 = 0
-            let max_w: f64 = -1.0
+            let max_v: f64 = -1.0
             for i in 0..n {
                 let w = if std.f64.is_finite(weights[i]) && weights[i] > 0.0 { weights[i] } else { -1.0 }
-                if w > max_w {
-                    max_w = w
+                if w > max_v {
+                    max_v = w
                     max_i = i
                 }
             }
-            out[max_i] += 1
-            used += 1
+            out[max_i] += deficit
+            deficit = 0
         }
     }
     out
@@ -542,17 +644,21 @@ pub struct SparkBar {
 
 /// Peak-preserving bucket downsampling when `bars.len > max_bars`, carrying `selected` if any
 /// day in the bucket is selected so the active cursor highlight is never lost.
+/// Returns `[]` when `max_bars == 0` or `bars.len == 0`, and uses overflow-safe bucket bounds.
 pub fn downsample_spark_bars(bars: [SparkBar], max_bars: u64) -> Vec<SparkBar> {
-    if bars.len <= max_bars || max_bars == 0 {
+    if max_bars == 0 || bars.len == 0 { return [] }
+    if bars.len <= max_bars {
         let out: Vec<SparkBar> = Vec.with_capacity(bars.len)
         for i in 0..bars.len { out.push(bars[i]) }
         return out
     }
     let out: Vec<SparkBar> = Vec.with_capacity(max_bars)
+    let q = bars.len / max_bars
+    let r = bars.len % max_bars
     for b in 0..max_bars {
-        let lo = (b * bars.len) / max_bars
-        let hi_raw = ((b + 1) * bars.len) / max_bars
-        let hi = if hi_raw > lo { hi_raw } else { lo + 1 }
+        let lo = b * q + (if b < r { b } else { r })
+        let step = q + (if b < r { 1 } else { 0 })
+        let hi = lo + step
         let peak = bars[lo]
         let any_sel = bars[lo].selected
         for j in (lo + 1)..hi {

@@ -148,7 +148,7 @@ pub fn render_cli_once_ascii(
     }
     if rows_all.len() > palette.ordered_keys.len() {
         swatches.push("${ansi_fg(palette.other_color, "●")} other")
-    } else if total > group_sum {
+    } else if unattributed_remainder(total, group_sum, kind) > 0.0 {
         swatches.push("${ansi_fg(palette.other_color, "●")} unattributed")
     }
     if !swatches.is_empty() {

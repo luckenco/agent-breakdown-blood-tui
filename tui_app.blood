@@ -46,6 +46,7 @@ pub struct TuiAppState {
     pub prev_group_mode: Option<GroupMode> = .None
     pub ranges: AllRanges
     pub table: tui.kit.TableState = tui.kit.TableState.new()
+    pub table_view_rows: u64 = 8
     pub selected_day_num: i64 = 0
     pub modal: TuiModal = .None
     pub sessions_dir: Option<str> = .None
@@ -123,11 +124,11 @@ pub fn tui_state_rebuild_ranges(mut s: TuiAppState) {
     s.selected_day_num = clamp_day_num(range, s.selected_day_num)
     let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
     let (rows, _) = group_entries_for_kind(range, gm.kind)
-    s.table.clamp(rows.len(), 8u64)
+    s.table.clamp(rows.len(), s.table_view_rows)
 }
 
 /// Replace backing session data (e.g. after `r` refresh) while preserving the user's selected
-/// calendar day (`selected_day_num`) across midnight rollovers.
+/// calendar day (`selected_day_num`) across midnight rollovers and clamping/closing stale modals.
 pub fn tui_state_apply_dataset(mut s: TuiAppState, move ds: LoadedDataset) {
     let prev_day = s.selected_day_num
     let prev_modal = s.modal
@@ -136,12 +137,23 @@ pub fn tui_state_apply_dataset(mut s: TuiAppState, move ds: LoadedDataset) {
     s.ranges = build_all_ranges(s.sessions.view_of(), s.today_day_num, s.harness_filter, s.group_mode)
     let range = s.ranges.get(s.range_idx)
     s.selected_day_num = clamp_day_num(range, prev_day)
-    if prev_modal is .DayInspector { day_num } {
-        s.modal = .DayInspector { day_num: clamp_day_num(range, day_num) }
-    }
     let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
     let (rows, _) = group_entries_for_kind(range, gm.kind)
-    s.table.clamp(rows.len(), 8u64)
+    match prev_modal {
+        .DayInspector { day_num } => {
+            s.modal = .DayInspector { day_num: clamp_day_num(range, day_num) }
+        }
+        .ModelDetail { row_idx } => {
+            if rows.is_empty() {
+                s.modal = .None
+            } else {
+                let max_i = rows.len() - 1
+                s.modal = .ModelDetail { row_idx: if row_idx > max_i { max_i } else { row_idx } }
+            }
+        }
+        _ => {}
+    }
+    s.table.clamp(rows.len(), s.table_view_rows)
     s.status_msg = "Refreshed"
 }
 
@@ -153,13 +165,55 @@ pub fn tui_state_row_count(s: TuiAppState) -> u64 {
 }
 
 pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
+    // Modal isolation: while any modal is open, ignore background click/navigation messages.
+    if !(s.modal is .None) {
+        return match msg {
+            .Quit => .Quit
+            .CloseModal | .DrillBack => {
+                s.modal = .None
+                .Redraw
+            }
+            .OpenHelp => {
+                if s.modal is .Help {
+                    s.modal = .None
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .SelectDay { day_num } => {
+                if s.modal is .DayInspector { .. } {
+                    let range = s.ranges.get(s.range_idx)
+                    let clamped = clamp_day_num(range, day_num)
+                    s.selected_day_num = clamped
+                    s.modal = .DayInspector { day_num: clamped }
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .StepDay { delta } => {
+                if s.modal is .DayInspector { .. } {
+                    let range = s.ranges.get(s.range_idx)
+                    let clamped = clamp_day_num(range, s.selected_day_num + delta)
+                    s.selected_day_num = clamped
+                    s.modal = .DayInspector { day_num: clamped }
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    }
+
     match msg {
         .SetRange { idx } => {
             if idx < 4 && s.range_idx != idx {
                 s.range_idx = idx
                 let range = s.ranges.get(s.range_idx)
                 s.selected_day_num = clamp_day_num(range, s.selected_day_num)
-                s.table.clamp(tui_state_row_count(s), 8u64)
+                s.table.clamp(tui_state_row_count(s), s.table_view_rows)
                 s.status_msg = ""
                 .Redraw
             } else {
@@ -170,7 +224,7 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             s.range_idx = (s.range_idx + 3) % 4
             let range = s.ranges.get(s.range_idx)
             s.selected_day_num = clamp_day_num(range, s.selected_day_num)
-            s.table.clamp(tui_state_row_count(s), 8u64)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
             s.status_msg = ""
             .Redraw
         }
@@ -178,14 +232,14 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             s.range_idx = (s.range_idx + 1) % 4
             let range = s.ranges.get(s.range_idx)
             s.selected_day_num = clamp_day_num(range, s.selected_day_num)
-            s.table.clamp(tui_state_row_count(s), 8u64)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
             s.status_msg = ""
             .Redraw
         }
         .SetMetric { idx } => {
             if idx < 4 && s.mode_idx != idx {
                 s.mode_idx = idx
-                s.table.clamp(tui_state_row_count(s), 8u64)
+                s.table.clamp(tui_state_row_count(s), s.table_view_rows)
                 s.status_msg = ""
                 .Redraw
             } else {
@@ -194,13 +248,13 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
         }
         .NextMetric => {
             s.mode_idx = (s.mode_idx + 1) % 4
-            s.table.clamp(tui_state_row_count(s), 8u64)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
             s.status_msg = ""
             .Redraw
         }
         .PrevMetric => {
             s.mode_idx = (s.mode_idx + 3) % 4
-            s.table.clamp(tui_state_row_count(s), 8u64)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
             s.status_msg = ""
             .Redraw
         }
@@ -249,7 +303,7 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
         .SelectRow { idx } => {
             let n = tui_state_row_count(s)
             if n == 0 { return .None }
-            s.table.select(idx, n, 8u64)
+            s.table.select(idx, n, s.table_view_rows)
             .Redraw
         }
         .ActivateRow { idx } => {
@@ -257,7 +311,7 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
             let (rows, _) = group_entries_for_kind(range, gm.kind)
             if idx >= rows.len() { return .None }
-            s.table.select(idx, rows.len(), 8u64)
+            s.table.select(idx, rows.len(), s.table_view_rows)
             if s.group_mode is .Harness {
                 s.prev_harness_filter = .Some(s.harness_filter.clone())
                 s.prev_group_mode = .Some(s.group_mode)
@@ -273,10 +327,6 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             }
         }
         .DrillBack => {
-            if !(s.modal is .None) {
-                s.modal = .None
-                return .Redraw
-            }
             if s.prev_harness_filter is .Some(prev_f) {
                 s.harness_filter = prev_f.clone()
                 s.group_mode = s.prev_group_mode ?? .Harness
@@ -298,9 +348,6 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
         .StepDay { delta } => {
             let range = s.ranges.get(s.range_idx)
             s.selected_day_num = clamp_day_num(range, s.selected_day_num + delta)
-            if s.modal is .DayInspector { .. } {
-                s.modal = .DayInspector { day_num: s.selected_day_num }
-            }
             .Redraw
         }
         .OpenDayInspector => {
@@ -320,17 +367,10 @@ pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
             }
         }
         .OpenHelp => {
-            s.modal = if s.modal is .Help { .None } else { .Help }
+            s.modal = .Help
             .Redraw
         }
-        .CloseModal => {
-            if !(s.modal is .None) {
-                s.modal = .None
-                .Redraw
-            } else {
-                .None
-            }
-        }
+        .CloseModal => .None
         .Refresh => {
             s.status_msg = "Refreshed"
             .Redraw
@@ -398,11 +438,76 @@ pub fn tui_handle_event_pure(mut s: TuiAppState, ev: terminal.Event) -> (tui.Act
             return (tui_state_update(mut s, .NextMetric), false)
         }
         let n = tui_state_row_count(s)
-        if s.table.handle_key(ev, n, 8u64) {
+        if s.table.handle_key(ev, n, s.table_view_rows) {
             return (.Redraw, false)
         }
     }
     (.None, false)
+}
+
+/// Minimal Stage 1 visible modal overlay (replaced by full rich modals in Stage 2).
+priv fn draw_stage1_modal(s: TuiAppState, mut v: tui.View<TuiMsg>) {
+    let vw = v.width()
+    let modal_w: u16 = if vw > 58 { 54u16 } else if vw > 4 { vw - 4 } else { vw }
+    let muted = tui_rgb(LABEL_RGB)
+    let range = s.ranges.get(s.range_idx)
+    let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+    match s.modal {
+        .None => {}
+        .Help => {
+            tui.kit.modal(mut v, "help_modal", "Keybindings", tui.Overlay {
+                width: .fixed(modal_w),
+                height: .Hug,
+                backdrop: true,
+                trap_focus: true,
+                padding: .xy(1, 0),
+            }) { v =>
+                v.on_backdrop_click(.CloseModal)
+                v.text("1-4 / Left/Right : Switch range (7d/30d/90d/1y)")
+                v.text("Tab / m          : Switch metric (tok/sess/msg/cost)")
+                v.text("g / f / a        : Group mode / cycle filter / all")
+                v.text("Up/Down / j/k    : Select row | Enter: Drill / Detail")
+                v.text("[ / ] / d        : Step day / Day Inspector | r: Refresh")
+                v.text("Esc / ? / q      : Close / Back / Quit", foreground: muted)
+            }
+        }
+        .DayInspector { day_num } => {
+            let di = day_idx_for_num(range, day_num)
+            let day = range.days[di]
+            let title = "Day Inspector: ${day_num_to_key(day.day_num)}"
+            tui.kit.modal(mut v, "day_modal", title, tui.Overlay {
+                width: .fixed(modal_w),
+                height: .Hug,
+                backdrop: true,
+                trap_focus: true,
+                padding: .xy(1, 0),
+            }) { v =>
+                v.on_backdrop_click(.CloseModal)
+                v.text("Tokens: ${format_count(day.tokens)}  Sessions: ${format_count(day.sessions)}")
+                v.text("Messages: ${format_count(day.messages)}  API-Eq: ${format_usd(day.total_cost)}")
+                v.text("Left/Right: prev/next day  Esc: close", foreground: muted)
+            }
+        }
+        .ModelDetail { row_idx } => {
+            let (rows, total) = group_entries_for_kind(range, gm.kind)
+            if row_idx < rows.len() {
+                let row = rows[row_idx]
+                let safe_k = sanitize_display_text(row.key)
+                let pct: u64 = if total > 0.0 { std.f64.round((row.value / total) * 100.0).to_u64() } else { 0 }
+                tui.kit.modal(mut v, "detail_modal", "Detail: ${safe_k}", tui.Overlay {
+                    width: .fixed(modal_w),
+                    height: .Hug,
+                    backdrop: true,
+                    trap_focus: true,
+                    padding: .xy(1, 0),
+                }) { v =>
+                    v.on_backdrop_click(.CloseModal)
+                    v.text("Metric (${metric_label(gm.kind)}): ${format_metric_value(row.value, gm.kind)} (${pct}%)")
+                    v.text("Esc: close", foreground: muted)
+                }
+            }
+        }
+    }
 }
 
 /// Stage 1 minimal responsive `pkg/tui` smoke shell (expanded with charts & modals in Stage 2).
@@ -418,6 +523,8 @@ pub fn draw_tui_app(mut s: TuiAppState, mut v: tui.View<TuiMsg>) {
     let border = tui_rgb(CARD_BORDER)
     let muted = tui_rgb(LABEL_RGB)
     let accent = tui_rgb(PALETTE_COLORS[1])
+    let vh = v.height().to_u64()
+    s.table_view_rows = if vh > 11 { vh - 11 } else { 1 }
 
     v.col_keyed("root", width: .Fill, height: .Fill, background: bg, padding: .xy(1, 0), gap: 1, clip: true) { v =>
         // Header row
@@ -458,17 +565,18 @@ pub fn draw_tui_app(mut s: TuiAppState, mut v: tui.View<TuiMsg>) {
             }
         }
 
-        // Breakdown table preview
+        // Breakdown table preview (`TableState` owns keyboard selection; rows stay non-focusable so
+        // Enter/Space always activate `s.table.selected` cleanly while mouse clicks still route).
         let (rows_all, total) = group_entries_for_kind(range, kind)
-        s.table.clamp(rows_all.len(), 8u64)
+        s.table.clamp(rows_all.len(), s.table_view_rows)
         v.col_keyed("table_box", width: .Fill, height: .Fill, border: .Rounded, border_color: border, padding: .x(1), clip: true) { v =>
-            let (first, end) = s.table.visible_bounds(rows_all.len(), 8u64)
+            let (first, end) = s.table.visible_bounds(rows_all.len(), s.table_view_rows)
             for i in first..end {
                 let row = rows_all[i]
                 let pct: u64 = if total > 0.0 { std.f64.round((row.value / total) * 100.0).to_u64() } else { 0 }
                 let sel = i == s.table.selected
                 v.indexed(i) { v =>
-                    v.row_keyed("row", width: .Fill, height: .fixed(1), selected: sel, focusable: true, gap: 1) { v =>
+                    v.row_keyed("row", width: .Fill, height: .fixed(1), selected: sel, gap: 1) { v =>
                         v.on_click(.ActivateRow { idx: i })
                         v.text_untrusted(row.key, width: .Fill, bold: sel)
                         v.text("${pct}%", width: .fixed(5), align: .End, foreground: muted)
@@ -476,13 +584,19 @@ pub fn draw_tui_app(mut s: TuiAppState, mut v: tui.View<TuiMsg>) {
                 }
             }
             if rows_all.is_empty() {
-                v.text("(no sessions in this window)", foreground: muted)
+                if range.sessions > 0 {
+                    v.text("(${format_count(range.sessions)} sessions recorded, no model attribution)", foreground: muted)
+                } else {
+                    v.text("(no sessions recorded in this window)", foreground: muted)
+                }
             }
         }
 
         // Footer key hints
-        tui.kit.status_bar(mut v, "footer", "1-4 range  Tab metric  g group  f filter  Enter drill  r refresh  ? help  q quit", s.status_msg)
+        tui.kit.status_bar(mut v, "footer", "1-4 range  Tab metric  g group  f filter  Enter drill  d day  r refresh  ? help  q quit", s.status_msg)
     }
+
+    draw_stage1_modal(s, mut v)
 }
 
 pub fn run_tui_app(mut state: TuiAppState) -> u8 needs {
@@ -506,6 +620,10 @@ pub fn run_tui_app(mut state: TuiAppState) -> u8 needs {
     let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("agent-breakdown-blood-tui: failed to open terminal wake channel (status=${wch.status()})")
+        return 1u8
+    }
     let rx_ch = std.sync.Channel.new<TuiMsg>(32u64)
     defer {
         rx_ch.close()
