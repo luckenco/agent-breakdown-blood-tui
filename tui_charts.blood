@@ -15,6 +15,31 @@ pub fn metric_short_label(kind: Metric) -> str {
     }
 }
 
+/// Compact metric value formatted to fit narrow Y-axis labels (e.g. `$12.3K`, `893.7M`) without
+/// truncating large costs like `$12345.67` at 6–8 columns.
+pub fn format_compact_metric_value(val: f64, kind: Metric) -> str {
+    if !std.f64.is_finite(val) || !(val > 0.0) {
+        return if kind is .Cost { "$0.00" } else { "0" }
+    }
+    match kind {
+        .Cost => {
+            let d = "$"
+            if val >= 1_000_000.0 {
+                "${d}${format_fixed(val / 1_000_000.0, 1)}M"
+            } else if val >= 10_000.0 {
+                "${d}${format_fixed(val / 1_000.0, 1)}K"
+            } else if val >= 1_000.0 {
+                "${d}${format_fixed(val / 1_000.0, 2)}K"
+            } else if val >= 100.0 {
+                "${d}${format_fixed(val, 1)}"
+            } else {
+                format_usd(val)
+            }
+        }
+        _ => format_count(std.f64.round(val).to_u64())
+    }
+}
+
 pub fn repeat_glyph(glyph: str, count: u64) -> str {
     if count == 0 || glyph.is_empty() { return "" }
     let out = std.bytes.Bytes.with_capacity(glyph.len() * count)
@@ -36,7 +61,7 @@ pub fn fit_display_text(s: str, max_cols: u64, wm: ui.tokens.WidthMethod) -> str
     ui.tokens.fit_with(clean, max_cols, ui.tokens.Cut.Right, wm)
 }
 
-/// Right-align ASCII/display text `s` into exact `width` cells (truncating if wider).
+/// Right-align display text `s` into exact `width` cells (truncating if wider).
 pub fn pad_left_cols(s: str, width: u64, wm: ui.tokens.WidthMethod) -> str {
     if width == 0 { return "" }
     let fitted = fit_display_text(s, width, wm)
@@ -61,6 +86,148 @@ priv struct HeatCell {
     pub selected: bool
 }
 
+@derive(Copy)
+priv struct HeatmapGeometry {
+    pub inner_w: u64
+    pub label_w: u64
+    pub avail_grid_w: u64
+    pub cell_w: u64
+    pub gap: u64
+    pub step: u64
+    pub start_day: i64
+    pub end_day: i64
+    pub grid_start: i64
+    pub weeks: u64
+    pub visible_weeks: u64
+    pub week_start_idx: u64
+    pub grid_col_start: u64
+    pub grid_row_start: u64
+    pub grid_rows: u64
+}
+
+/// Shared heatmap geometry used by both `draw_heatmap_panel` and `hit_test_heatmap` so rendering
+/// and click hit-testing can never drift. Pans the `1y` window when `selected_day_num` steps
+/// earlier than the default recent-week slice so the cursor never vanishes off-screen.
+priv fn compute_heatmap_geometry(
+    range: RangeData,
+    selected_day_num: i64,
+    avail_cols: u16,
+    compact: bool,
+) -> HeatmapGeometry {
+    let inner_w: u64 = if avail_cols > 4 { avail_cols.to_u64() - 4 } else { 0 }
+    let label_w: u64 = 4
+    let avail_grid_w: u64 = if inner_w > label_w { inner_w - label_w } else { 0 }
+    let start_day = range.start_day_num
+    let end_day = if range.num_days > 0 { range.start_day_num + range.num_days - 1 } else { range.start_day_num }
+    let grid_start = start_day - monday_index(day_num_to_date(start_day))
+    let grid_end = end_day + (6 - monday_index(day_num_to_date(end_day)))
+    let total_days = grid_end - grid_start + 1
+    let weeks: u64 = if !range.days.is_empty() && total_days > 0 { ((total_days + 6) / 7).to_u64() } else { 0 }
+
+    let (cell_w, gap): (u64, u64) = if weeks == 0 {
+        (1, 0)
+    } else if range.num_days <= 30 && weeks * 4 <= avail_grid_w + 1 {
+        (3, 1)
+    } else if range.num_days <= 90 && weeks * 3 <= avail_grid_w + 1 {
+        (2, 1)
+    } else if weeks * 2 <= avail_grid_w + 1 {
+        (1, 1)
+    } else {
+        (1, 0)
+    }
+
+    let step = cell_w + gap
+    let max_vis_weeks: u64 = if step > 0 { (avail_grid_w + gap) / step } else { 0 }
+    let visible_weeks: u64 = if weeks < max_vis_weeks { weeks } else { max_vis_weeks }
+
+    // Default to the most-recent `visible_weeks` slice, but pan left if `selected_day_num` is earlier.
+    let default_start: u64 = weeks - visible_weeks
+    let week_start_idx: u64 = if visible_weeks >= weeks || visible_weeks == 0 {
+        0
+    } else {
+        let sel_clamped = clamp_day_num(range, selected_day_num)
+        let sel_off = if sel_clamped >= grid_start { (sel_clamped - grid_start).to_u64() } else { 0 }
+        let sel_week_raw = sel_off / 7
+        let sel_week = if sel_week_raw >= weeks { weeks - 1 } else { sel_week_raw }
+        if sel_week >= default_start {
+            default_start
+        } else {
+            let lead: u64 = if sel_week >= 2 { sel_week - 2 } else { 0 }
+            if lead > default_start { default_start } else { lead }
+        }
+    }
+
+    HeatmapGeometry {
+        inner_w,
+        label_w,
+        avail_grid_w,
+        cell_w,
+        gap,
+        step,
+        start_day,
+        end_day,
+        grid_start,
+        weeks,
+        visible_weeks,
+        week_start_idx,
+        // Card chrome: 1 left border + 1 horizontal padding + `label_w` weekday gutter.
+        grid_col_start: 2 + label_w,
+        // Card chrome: top border (row 0) + compact month row (row 1) OR wide title (row 1) + month (row 2).
+        grid_row_start: if compact { 2 } else { 3 },
+        grid_rows: if compact { 4 } else { 7 },
+    }
+}
+
+/// Coordinate-aware hit-test for `draw_heatmap_panel`.
+/// `(rel_col, rel_row)` are 0-based coordinates relative to the card's outer top-left `(x, y)`.
+/// Returns `.None` for borders, padding, title/month/legend rows, weekday labels, gaps, and
+/// out-of-range cells; returns `.Some(day_num)` for valid in-range calendar cells.
+pub fn hit_test_heatmap(
+    range: RangeData,
+    selected_day_num: i64,
+    avail_cols: u16,
+    compact: bool,
+    rel_col: u16,
+    rel_row: u16,
+) -> Option<i64> {
+    if range.days.is_empty() { return .None }
+    let g = compute_heatmap_geometry(range, selected_day_num, avail_cols, compact)
+    if g.inner_w < 10 || g.visible_weeks == 0 || g.step == 0 { return .None }
+
+    let r = rel_row.to_u64()
+    let c = rel_col.to_u64()
+    if r < g.grid_row_start || r >= g.grid_row_start + g.grid_rows { return .None }
+    if c < g.grid_col_start || c >= 2 + g.inner_w { return .None }
+
+    let gx = c - g.grid_col_start
+    let col_w = gx / g.step
+    let in_cell = gx % g.step
+    if col_w >= g.visible_weeks || in_cell >= g.cell_w { return .None }
+
+    let w = g.week_start_idx + col_w
+    if !compact {
+        let day_row = (r - g.grid_row_start).to_i64()
+        let d_num = g.grid_start + (w.to_i64() * 7) + day_row
+        if d_num < g.start_day || d_num > g.end_day { return .None }
+        return .Some(d_num)
+    }
+
+    let rp = r - g.grid_row_start
+    let r_top = (rp * 2).to_i64()
+    let r_bot = r_top + 1
+    let top_d = g.grid_start + (w.to_i64() * 7) + r_top
+    if top_d >= g.start_day && top_d <= g.end_day {
+        return .Some(top_d)
+    }
+    if r_bot < 7 {
+        let bot_d = g.grid_start + (w.to_i64() * 7) + r_bot
+        if bot_d >= g.start_day && bot_d <= g.end_day {
+            return .Some(bot_d)
+        }
+    }
+    .None
+}
+
 priv fn eval_heat_cell(
     cell_day: i64,
     start_day: i64,
@@ -81,17 +248,41 @@ priv fn eval_heat_cell(
     let day = range.days[idx]
     let val = day_metric_value(day, kind)
     let is_sel = cell_day == selected_day_num
-    if !(val > 0.0) {
+    let has_any_activity = day.sessions > 0 || day.messages > 0 || day.tokens > 0 || day.total_cost > 0.0
+    if !(std.f64.is_finite(val) && val > 0.0) {
+        if has_any_activity {
+            // Active day with zero selected-metric value (e.g. model-less session in Tokens mode):
+            // render in subdued OTHER_RGB so it remains distinct from truly empty days.
+            let subdued = mix_rgb(TUI_BG_CARD, palette.other_color, 0.34)
+            return HeatCell { in_range: true, rgb: subdued, selected: is_sel }
+        }
         return HeatCell { in_range: true, rgb: EMPTY_CELL, selected: is_sel }
     }
     // `day_mixed_color` returns `palette.other_color` (`OTHER_RGB`) for active model-less days.
     let hue = day_mixed_color(day, palette, kind)
-    let t = if denom > 0.0 { clamp01(std.f64.log1p(val) / denom) } else { 0.0 }
+    let t = if std.f64.is_finite(denom) && denom > 0.0 { clamp01(std.f64.log1p(val) / denom) } else { 0.0 }
     let mixed = mix_rgb(TUI_BG_CARD, hue, 0.28 + 0.72 * t)
     HeatCell { in_range: true, rgb: mixed, selected: is_sel }
 }
 
-priv fn build_month_header_str(
+/// Returns the new month (`1..=12`) if day 1 of a calendar month falls within week `w`
+/// intersected with `[start_day, end_day]`, or `0` when no month starts in that week.
+priv fn week_month_boundary(grid_start: i64, start_day: i64, end_day: i64, w: u64) -> u64 {
+    let base = grid_start + (w.to_i64() * 7)
+    for row in 0..7i64 {
+        let d_num = base + row
+        if d_num < start_day || d_num > end_day { continue }
+        let dt = day_num_to_date(d_num)
+        if dt.day.to_u64() == 1 {
+            return dt.month.to_u64()
+        }
+    }
+    0
+}
+
+/// Build the month header line strictly anchored to true calendar month boundaries (never
+/// shifting a colliding month onto a later week) and return `(header_str, rightmost_used_col)`.
+priv fn build_month_header(
     grid_start: i64,
     start_day: i64,
     end_day: i64,
@@ -99,42 +290,69 @@ priv fn build_month_header_str(
     visible_weeks: u64,
     step: u64,
     avail_grid_w: u64,
-) -> str {
-    if avail_grid_w == 0 { return "" }
+) -> (str, u64) {
+    if avail_grid_w == 0 || visible_weeks == 0 { return ("", 0) }
     let buf: Vec<u8> = Vec.filled<u8>(avail_grid_w, ' ')
     let last_month: u64 = 0
     let last_end_col: u64 = 0
     let has_prev = false
 
+    // If a true month boundary occurs within the first `< 4` columns (e.g. Dec 24 stub before Jan 1),
+    // skip labeling the col-0 stub so the real month boundary gets the label cleanly.
+    let early_boundary = false
+    for look in 1..visible_weeks {
+        let col_off = look * step
+        if col_off >= 4 { break }
+        if week_month_boundary(grid_start, start_day, end_day, week_start_idx + look) > 0 {
+            early_boundary = true
+            break
+        }
+    }
+
     for col_w in 0..visible_weeks {
         let w = week_start_idx + col_w
-        let raw_d = grid_start + (w.to_i64() * 7)
-        let clamped = if raw_d < start_day { start_day } else { raw_d }
-        if clamped > end_day { continue }
         let col_off = col_w * step
-        if col_off + 3 > avail_grid_w { break }
-        let dt = day_num_to_date(clamped)
-        let m_u = dt.month.to_u64()
-        if m_u < 1 || m_u > 12 { continue }
-        let min_gap_ok = !has_prev || col_off >= last_end_col + 1
-        if m_u != last_month && min_gap_ok {
-            let lbl = MONTHS_SHORT[m_u - 1]
-            for k in 0..3u64 {
-                if k < lbl.len() && col_off + k < avail_grid_w {
-                    buf[col_off + k] = lbl.byte(k)
+        let m_u: u64 = if col_w == 0 {
+            if early_boundary {
+                0
+            } else {
+                let wb0 = week_month_boundary(grid_start, start_day, end_day, w)
+                if wb0 > 0 {
+                    wb0
+                } else {
+                    let raw_d = grid_start + (w.to_i64() * 7)
+                    let clamped = if raw_d < start_day { start_day } else { raw_d }
+                    if clamped <= end_day { day_num_to_date(clamped).month.to_u64() } else { 0 }
                 }
             }
-            last_month = m_u
-            last_end_col = col_off + 3
-            has_prev = true
+        } else {
+            week_month_boundary(grid_start, start_day, end_day, w)
         }
+        if m_u < 1 || m_u > 12 { continue }
+
+        // Always advance `last_month` on the true boundary; if it collides with the previous
+        // label, skip it cleanly rather than shifting it onto a later week.
+        let is_new_month = m_u != last_month
+        last_month = m_u
+        if !is_new_month { continue }
+        if col_off + 3 > avail_grid_w { continue }
+        if has_prev && col_off < last_end_col + 1 { continue }
+
+        let lbl = MONTHS_SHORT[m_u - 1]
+        for k in 0..3u64 {
+            if k < lbl.len() && col_off + k < avail_grid_w {
+                buf[col_off + k] = lbl.byte(k)
+            }
+        }
+        last_end_col = col_off + 3
+        has_prev = true
     }
 
     let out = std.bytes.Bytes.with_capacity(avail_grid_w)
     for i in 0..avail_grid_w {
         out.push_byte(buf[i])
     }
-    out.to_str() ?? ""
+    (out.to_str() ?? "", last_end_col)
 }
 
 priv fn emit_legend_spans(mut v: tui.View<TuiMsg>, accent: Rgb) {
@@ -155,7 +373,7 @@ priv fn emit_legend_spans(mut v: tui.View<TuiMsg>, accent: Rgb) {
 /// Truecolor calendar heatmap panel.
 /// - `compact == true` (`80x24`): `height: .fixed(7)` rounded card (1 month/legend row + 4 half-block `▀`/`▄` rows).
 /// - `compact == false` (wide): `height: .fixed(11)` rounded card (1 title/legend row + 1 month row + 7 full-block `█` rows).
-/// - Automatically slices `1y` to the most recent weeks when `avail_cols` is narrow.
+/// - Automatically slices/pans `1y` when `avail_cols` is narrow so `selected_day_num` stays visible.
 /// - Renders active model-less days in `OTHER_RGB` and highlights `selected_day_num` in `CURSOR_RGB`.
 pub fn draw_heatmap_panel(
     mut v: tui.View<TuiMsg>,
@@ -176,7 +394,8 @@ pub fn draw_heatmap_panel(
     let muted = tui_rgb(TEXT_MUTED_RGB)
     let lbl_col = tui_rgb(TUI_TEXT_SECONDARY)
     let primary = tui_rgb(TEXT_PRIMARY_RGB)
-    let inner_w: u64 = if avail_cols > 4 { avail_cols.to_u64() - 4 } else { 0 }
+
+    let g = compute_heatmap_geometry(range, selected_day_num, avail_cols, compact)
 
     v.col_keyed(
         "heatmap_card",
@@ -188,39 +407,10 @@ pub fn draw_heatmap_panel(
         padding: .x(1),
         clip: true,
     ) { v =>
-        v.on_click(.OpenDayInspector)
-
-        if range.days.is_empty() || inner_w < 10 {
+        if range.days.is_empty() || g.inner_w < 10 {
             v.text("Heatmap", foreground: muted, width: .Fill)
             return
         }
-
-        let start_day = range.start_day_num
-        let end_day = range.start_day_num + range.num_days - 1
-        let grid_start = start_day - monday_index(day_num_to_date(start_day))
-        let grid_end = end_day + (6 - monday_index(day_num_to_date(end_day)))
-        let total_days = grid_end - grid_start + 1
-        let weeks: u64 = if total_days > 0 { ((total_days + 6) / 7).to_u64() } else { 0 }
-
-        let label_w: u64 = 4
-        let avail_grid_w: u64 = if inner_w > label_w { inner_w - label_w } else { 0 }
-
-        let (cell_w, gap): (u64, u64) = if weeks == 0 {
-            (1, 0)
-        } else if range.num_days <= 30 && weeks * 4 <= avail_grid_w + 1 {
-            (3, 1)
-        } else if range.num_days <= 90 && weeks * 3 <= avail_grid_w + 1 {
-            (2, 1)
-        } else if weeks * 2 <= avail_grid_w + 1 {
-            (1, 1)
-        } else {
-            (1, 0)
-        }
-
-        let step = cell_w + gap
-        let max_vis_weeks: u64 = if step > 0 { (avail_grid_w + gap) / step } else { 0 }
-        let visible_weeks: u64 = if weeks < max_vis_weeks { weeks } else { max_vis_weeks }
-        let week_start_idx: u64 = weeks - visible_weeks
 
         let range_lbl = if range.num_days == 365 { "1y" } else { "${range.num_days}d" }
         let metric_txt = if requested == kind {
@@ -231,8 +421,12 @@ pub fn draw_heatmap_panel(
 
         if !compact {
             // Wide mode header row: title + cursor date + `Less ■■■■ More` legend.
-            let title_str = if visible_weeks < weeks {
-                "Activity · ${range_lbl} (last ${visible_weeks}w) · ${metric_txt}"
+            let title_str = if g.visible_weeks < g.weeks {
+                if g.week_start_idx + g.visible_weeks == g.weeks {
+                    "Activity · ${range_lbl} (last ${g.visible_weeks}w) · ${metric_txt}"
+                } else {
+                    "Activity · ${range_lbl} (w${g.week_start_idx + 1}..${g.week_start_idx + g.visible_weeks}) · ${metric_txt}"
+                }
             } else {
                 "Activity · ${range_lbl} · ${metric_txt}"
             }
@@ -243,26 +437,26 @@ pub fn draw_heatmap_panel(
             let sel_w = ui.tokens.str_width_with(sel_badge, v.width_method)
 
             v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
-                if inner_w >= title_w + sel_w + legend_w + 2 {
+                if g.inner_w >= title_w + sel_w + legend_w + 2 {
                     v.span(title_str, .{ foreground: primary, background: bg, bold: true })
                     v.span(sel_badge, .{ foreground: tui_rgb(accent), background: bg })
-                    let pad = inner_w - title_w - sel_w - legend_w
+                    let pad = g.inner_w - title_w - sel_w - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
                     emit_legend_spans(mut v, accent)
-                } else if inner_w >= title_w + legend_w + 1 {
+                } else if g.inner_w >= title_w + legend_w + 1 {
                     v.span(title_str, .{ foreground: primary, background: bg, bold: true })
-                    let pad = inner_w - title_w - legend_w
+                    let pad = g.inner_w - title_w - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
                     emit_legend_spans(mut v, accent)
                 } else {
-                    let fitted = fit_display_text(title_str, inner_w, v.width_method)
+                    let fitted = fit_display_text(title_str, g.inner_w, v.width_method)
                     v.span(fitted, .{ foreground: primary, background: bg, bold: true })
                 }
             }
 
             // Month header row
-            let months_str = build_month_header_str(
-                grid_start, start_day, end_day, week_start_idx, visible_weeks, step, avail_grid_w,
+            let (months_str, _) = build_month_header(
+                g.grid_start, g.start_day, g.end_day, g.week_start_idx, g.visible_weeks, g.step, g.avail_grid_w,
             )
             v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
                 v.span("    ", .{ foreground: muted, background: bg })
@@ -277,53 +471,52 @@ pub fn draw_heatmap_panel(
                     else { "    " }
                 v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
                     v.span(row_lbl, .{ foreground: muted, background: bg })
-                    for col_w in 0..visible_weeks {
-                        if col_w > 0 && gap > 0 {
-                            v.span(repeat_ascii(' ', gap), .{ foreground: muted, background: bg })
+                    for col_w in 0..g.visible_weeks {
+                        if col_w > 0 && g.gap > 0 {
+                            v.span(repeat_ascii(' ', g.gap), .{ foreground: muted, background: bg })
                         }
-                        let w = week_start_idx + col_w
-                        let d_num = grid_start + (w.to_i64() * 7) + row
-                        let cell = eval_heat_cell(d_num, start_day, end_day, range, palette, kind, denom, selected_day_num)
+                        let w = g.week_start_idx + col_w
+                        let d_num = g.grid_start + (w.to_i64() * 7) + row
+                        let cell = eval_heat_cell(d_num, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
                         if !cell.in_range {
-                            v.span(repeat_ascii(' ', cell_w), .{ foreground: bg, background: bg })
+                            v.span(repeat_ascii(' ', g.cell_w), .{ foreground: bg, background: bg })
                         } else if cell.selected {
-                            if cell_w >= 3 {
+                            if g.cell_w >= 3 {
                                 v.span("█", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
-                                v.span(repeat_glyph("█", cell_w - 2), .{ foreground: tui_rgb(cell.rgb), background: bg })
+                                v.span(repeat_glyph("█", g.cell_w - 2), .{ foreground: tui_rgb(cell.rgb), background: bg })
                                 v.span("█", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
                             } else {
-                                v.span(repeat_glyph("█", cell_w), .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span(repeat_glyph("█", g.cell_w), .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
                             }
                         } else {
-                            v.span(repeat_glyph("█", cell_w), .{ foreground: tui_rgb(cell.rgb), background: bg })
+                            v.span(repeat_glyph("█", g.cell_w), .{ foreground: tui_rgb(cell.rgb), background: bg })
                         }
                     }
                 }
             }
         } else {
-            // Compact mode (`80x24`): 1 combined month+legend header row + 4 half-block rows (`▀`/`▄`) = 5 inner rows.
+            // Compact mode (`80x24`): 1 month header row + 4 half-block rows (`▀`/`▄`) = 5 inner rows.
+            // Render the inline legend ONLY in genuine free space to the right of BOTH the heatmap
+            // grid and the rightmost month label so the legend never steals month-header space.
             let legend_w: u64 = 14
-            let grid_used_w = if visible_weeks > 0 { visible_weeks * step - gap } else { 0 }
-            let show_legend = inner_w >= label_w + grid_used_w + legend_w + 2
-                || (inner_w >= 32 && visible_weeks < 18)
-            let month_budget = if show_legend && inner_w > label_w + legend_w + 1 {
-                inner_w - label_w - legend_w - 1
-            } else {
-                avail_grid_w
-            }
-            let months_str = build_month_header_str(
-                grid_start, start_day, end_day, week_start_idx, visible_weeks, step, month_budget,
+            let (full_months, months_end) = build_month_header(
+                g.grid_start, g.start_day, g.end_day, g.week_start_idx, g.visible_weeks, g.step, g.avail_grid_w,
             )
+            let grid_used_w = if g.visible_weeks > 0 { g.visible_weeks * g.step - g.gap } else { 0 }
+            let occupied_grid = if months_end > grid_used_w { months_end } else { grid_used_w }
+            let show_legend = g.inner_w >= g.label_w + occupied_grid + 2 + legend_w
+
             v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
                 v.span("    ", .{ foreground: muted, background: bg })
-                v.span(months_str, .{ foreground: lbl_col, background: bg })
-                if show_legend && inner_w > label_w + month_budget + legend_w {
-                    let pad = inner_w - label_w - month_budget - legend_w
+                if show_legend {
+                    let prefix_len = if occupied_grid < full_months.len() { occupied_grid } else { full_months.len() }
+                    let months_prefix = full_months[0..prefix_len].clone()
+                    v.span(months_prefix, .{ foreground: lbl_col, background: bg })
+                    let pad = g.inner_w - g.label_w - prefix_len - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
                     emit_legend_spans(mut v, accent)
-                } else if show_legend && inner_w == label_w + month_budget + legend_w + 1 {
-                    v.span(" ", .{ foreground: muted, background: bg })
-                    emit_legend_spans(mut v, accent)
+                } else {
+                    v.span(full_months, .{ foreground: lbl_col, background: bg })
                 }
             }
 
@@ -334,52 +527,50 @@ pub fn draw_heatmap_panel(
                 let r_bot = r_top + 1
                 v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
                     v.span(pair_labels[rp], .{ foreground: muted, background: bg })
-                    for col_w in 0..visible_weeks {
-                        if col_w > 0 && gap > 0 {
-                            v.span(repeat_ascii(' ', gap), .{ foreground: muted, background: bg })
+                    for col_w in 0..g.visible_weeks {
+                        if col_w > 0 && g.gap > 0 {
+                            v.span(repeat_ascii(' ', g.gap), .{ foreground: muted, background: bg })
                         }
-                        let w = week_start_idx + col_w
-                        let top_d = grid_start + (w.to_i64() * 7) + r_top
-                        let top = eval_heat_cell(top_d, start_day, end_day, range, palette, kind, denom, selected_day_num)
+                        let w = g.week_start_idx + col_w
+                        let top_d = g.grid_start + (w.to_i64() * 7) + r_top
+                        let top = eval_heat_cell(top_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
                         let bot = if r_bot < 7 {
-                            let bot_d = grid_start + (w.to_i64() * 7) + r_bot
-                            eval_heat_cell(bot_d, start_day, end_day, range, palette, kind, denom, selected_day_num)
+                            let bot_d = g.grid_start + (w.to_i64() * 7) + r_bot
+                            eval_heat_cell(bot_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
                         } else {
-                            HeatCell { in_range: false, rgb: CARD_BG, selected: false }
+                            HeatCell { in_range: false, rgb: TUI_BG_CARD, selected: false }
                         }
 
                         if top.in_range && bot.in_range {
                             let tc = if top.selected { CURSOR_RGB } else { top.rgb }
                             let bc = if bot.selected { CURSOR_RGB } else { bot.rgb }
-                            if (top.selected || bot.selected) && cell_w >= 3 {
-                                let mid_tc = top.rgb
-                                let mid_bc = bot.rgb
+                            if (top.selected || bot.selected) && g.cell_w >= 3 {
                                 v.span("▀", .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
-                                v.span(repeat_glyph("▀", cell_w - 2), .{ foreground: tui_rgb(mid_tc), background: tui_rgb(mid_bc) })
+                                v.span(repeat_glyph("▀", g.cell_w - 2), .{ foreground: tui_rgb(top.rgb), background: tui_rgb(bot.rgb) })
                                 v.span("▀", .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
                             } else {
-                                v.span(repeat_glyph("▀", cell_w), .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
+                                v.span(repeat_glyph("▀", g.cell_w), .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
                             }
                         } else if top.in_range {
                             let tc = if top.selected { CURSOR_RGB } else { top.rgb }
-                            if top.selected && cell_w >= 3 {
+                            if top.selected && g.cell_w >= 3 {
                                 v.span("▀", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
-                                v.span(repeat_glyph("▀", cell_w - 2), .{ foreground: tui_rgb(top.rgb), background: bg })
+                                v.span(repeat_glyph("▀", g.cell_w - 2), .{ foreground: tui_rgb(top.rgb), background: bg })
                                 v.span("▀", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
                             } else {
-                                v.span(repeat_glyph("▀", cell_w), .{ foreground: tui_rgb(tc), background: bg })
+                                v.span(repeat_glyph("▀", g.cell_w), .{ foreground: tui_rgb(tc), background: bg })
                             }
                         } else if bot.in_range {
                             let bc = if bot.selected { CURSOR_RGB } else { bot.rgb }
-                            if bot.selected && cell_w >= 3 {
+                            if bot.selected && g.cell_w >= 3 {
                                 v.span("▄", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
-                                v.span(repeat_glyph("▄", cell_w - 2), .{ foreground: tui_rgb(bot.rgb), background: bg })
+                                v.span(repeat_glyph("▄", g.cell_w - 2), .{ foreground: tui_rgb(bot.rgb), background: bg })
                                 v.span("▄", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
                             } else {
-                                v.span(repeat_glyph("▄", cell_w), .{ foreground: tui_rgb(bc), background: bg })
+                                v.span(repeat_glyph("▄", g.cell_w), .{ foreground: tui_rgb(bc), background: bg })
                             }
                         } else {
-                            v.span(repeat_ascii(' ', cell_w), .{ foreground: bg, background: bg })
+                            v.span(repeat_ascii(' ', g.cell_w), .{ foreground: bg, background: bg })
                         }
                     }
                 }
@@ -391,6 +582,7 @@ pub fn draw_heatmap_panel(
 priv fn build_spark_bars_for_range(
     range: RangeData,
     palette: Palette,
+    use_palette: bool,
     kind: Metric,
     selected_day_num: i64,
 ) -> (Vec<SparkBar>, f64, i64) {
@@ -403,16 +595,22 @@ priv fn build_spark_bars_for_range(
         let peak_day = range.days[0].day_num
         for i in 0..range.days.len() {
             let d = range.days[i]
-            let val = day_metric_value(d, kind)
+            let raw_v = day_metric_value(d, kind)
+            let val = if std.f64.is_finite(raw_v) && raw_v > 0.0 { raw_v } else { 0.0 }
             if val > max_val {
                 max_val = val
                 peak_day = d.day_num
             }
-            let col = if val > 0.0 { day_mixed_color(d, palette, kind) } else { EMPTY_CELL }
+            let col = if val > 0.0 {
+                if use_palette { day_mixed_color(d, palette, kind) } else { OTHER_RGB }
+            } else {
+                EMPTY_CELL
+            }
             out.push(SparkBar {
                 value: val,
                 color: col,
                 selected: d.day_num == selected_day_num,
+                day_num: d.day_num,
             })
         }
         return (move out, max_val, peak_day)
@@ -433,6 +631,8 @@ priv fn build_spark_bars_for_range(
         let parts: Vec<WeightedColor> = []
         let sel = false
         let w_start = grid_start + w * 7
+        let rep_day = if w_start < start_day { start_day } else if w_start > end_day { end_day } else { w_start }
+        let best_in_week: f64 = 0.0
         for row in 0..7i64 {
             let cell_day = w_start + row
             if cell_day < start_day || cell_day > end_day { continue }
@@ -440,23 +640,132 @@ priv fn build_spark_bars_for_range(
             let idx = (cell_day - start_day).to_u64()
             if idx >= range.days.len() { continue }
             let day = range.days[idx]
-            let val = day_metric_value(day, kind)
-            if val > 0.0 && std.f64.is_finite(val) {
-                wval = add_finite_cost(wval, val)
-                parts.push(WeightedColor { color: day_mixed_color(day, palette, kind), weight: val })
+            let raw_v = day_metric_value(day, kind)
+            if std.f64.is_finite(raw_v) && raw_v > 0.0 {
+                wval = add_finite_cost(wval, raw_v)
+                if raw_v > best_in_week {
+                    best_in_week = raw_v
+                    rep_day = cell_day
+                }
+                if use_palette {
+                    parts.push(WeightedColor { color: day_mixed_color(day, palette, kind), weight: raw_v })
+                }
             }
         }
         if wval > max_val {
             max_val = wval
             peak_day = if w_start < start_day { start_day } else { w_start }
         }
-        let col = if wval > 0.0 { weighted_mix(parts.view_of()) } else { EMPTY_CELL }
-        out.push(SparkBar { value: wval, color: col, selected: sel })
+        let col = if wval > 0.0 {
+            if use_palette { weighted_mix(parts.view_of()) } else { OTHER_RGB }
+        } else {
+            EMPTY_CELL
+        }
+        out.push(SparkBar { value: wval, color: col, selected: sel, day_num: rep_day })
     }
     (move out, max_val, peak_day)
 }
 
+@derive(Copy)
+priv struct SparkPlotGeometry {
+    pub inner_w: u64
+    pub axis_w: u64
+    pub plot_w: u64
+    pub label_cols: u64
+}
+
+/// Shared sparkline axis/plot column budget used by both `draw_sparkline_panel` and `hit_test_sparkline`.
+priv fn compute_spark_plot_geometry(avail_cols: u16, peak_axis_str: str) -> SparkPlotGeometry {
+    let inner_w: u64 = if avail_cols > 4 { avail_cols.to_u64() - 4 } else { 0 }
+    // `peak_axis_str` is ASCII (`format_compact_metric_value`), so byte length == display cell width.
+    let desired_axis = peak_axis_str.len() + 1
+    let clamped_axis: u64 = if desired_axis < 6 { 6 } else if desired_axis > 9 { 9 } else { desired_axis }
+    let max_axis: u64 = if inner_w > 10 { inner_w - 10 } else if inner_w > 4 { inner_w - 4 } else { 0 }
+    let axis_w: u64 = if clamped_axis <= max_axis { clamped_axis } else { max_axis }
+    let plot_w: u64 = if inner_w > axis_w { inner_w - axis_w } else { 0 }
+    let label_cols: u64 = if axis_w > 1 { axis_w - 1 } else { 0 }
+    SparkPlotGeometry { inner_w, axis_w, plot_w, label_cols }
+}
+
+@derive(Copy)
+priv struct SparkBarLayout {
+    pub gap: u64
+    pub bw: u64
+    pub used: u64
+    pub left_pad: u64
+    pub right_pad: u64
+}
+
+/// Shared bar-column spacing for `nb <= plot_w` (including pre-downsampled slices of length `plot_w`).
+priv fn compute_spark_bar_layout(nb: u64, plot_w: u64) -> SparkBarLayout {
+    if nb == 0 || plot_w == 0 {
+        return SparkBarLayout { gap: 0, bw: 0, used: 0, left_pad: 0, right_pad: plot_w }
+    }
+    let gap: u64 = if plot_w >= nb * 4 { 1 } else { 0 }
+    let raw_bw = (plot_w + gap) / nb
+    let bw_unclamped = if raw_bw > gap { raw_bw - gap } else { 1 }
+    let bw: u64 = if bw_unclamped < 1 { 1 } else if bw_unclamped > 5 { 5 } else { bw_unclamped }
+    let used = nb * bw + (if nb > 1 { (nb - 1) * gap } else { 0 })
+    let left_pad = if plot_w > used { (plot_w - used) / 2 } else { 0 }
+    let right_pad = if plot_w > used + left_pad { plot_w - used - left_pad } else { 0 }
+    SparkBarLayout { gap, bw, used, left_pad, right_pad }
+}
+
+/// Coordinate-aware hit-test for `draw_sparkline_panel`.
+/// `(rel_col, rel_row)` are 0-based coordinates relative to the card's outer top-left `(x, y)`.
+/// Returns `.None` for borders, padding, header row, Y-axis label, empty plot margins, and bar gaps;
+/// returns `.Some(day_num)` for valid plotted bar columns (using `SparkBar.day_num`).
+pub fn hit_test_sparkline(
+    range: RangeData,
+    requested: Metric,
+    selected_day_num: i64,
+    avail_cols: u16,
+    bar_rows: u16,
+    rel_col: u16,
+    rel_row: u16,
+) -> Option<i64> {
+    if bar_rows == 0 || range.days.is_empty() { return .None }
+    let gm = graph_metric_for_range(range, requested)
+    let kind = gm.kind
+    let empty_pal = Palette { key_colors: Map.new(), other_color: OTHER_RGB, ordered_keys: [] }
+    let (raw_bars, max_val, _) = build_spark_bars_for_range(range, empty_pal, false, kind, selected_day_num)
+    if raw_bars.is_empty() { return .None }
+
+    let peak_axis_str = format_compact_metric_value(max_val, kind)
+    let geom = compute_spark_plot_geometry(avail_cols, peak_axis_str)
+    if geom.inner_w < 10 || geom.plot_w == 0 { return .None }
+
+    let r = rel_row.to_u64()
+    let c = rel_col.to_u64()
+    // Row 0 = top border, Row 1 = title/peak header, Rows 2..2+bar_rows = plotted bars.
+    if r < 2 || r >= 2 + bar_rows.to_u64() { return .None }
+    // Col 0 = left border, Col 1 = pad_x, Cols 2..2+axis_w = Y-axis.
+    let plot_col_start = 2 + geom.axis_w
+    if c < plot_col_start || c >= plot_col_start + geom.plot_w { return .None }
+
+    let px = c - plot_col_start
+    let plot_bars = if raw_bars.len() > geom.plot_w {
+        downsample_spark_bars(raw_bars.view_of(), geom.plot_w)
+    } else {
+        downsample_spark_bars(raw_bars.view_of(), raw_bars.len())
+    }
+    let nb = plot_bars.len()
+    if nb == 0 { return .None }
+
+    let lay = compute_spark_bar_layout(nb, geom.plot_w)
+    if px < lay.left_pad || px >= lay.left_pad + lay.used { return .None }
+    let stride = lay.bw + lay.gap
+    if stride == 0 { return .None }
+    let bx = px - lay.left_pad
+    let bi = bx / stride
+    let in_bar = bx % stride
+    if bi >= nb || in_bar >= lay.bw { return .None }
+    .Some(clamp_day_num(range, plot_bars[bi].day_num))
+}
+
 /// Emit one row (`ry` in `0..bar_rows`) of eighth-block vertical sparkline columns inside an open `v.rich`.
+/// Callers rendering multiple rows should pre-downsample `bars` once to `<= plot_w` so downsampling
+/// runs once per chart instead of once per plotted row.
 pub fn emit_spark_bar_row_spans(
     mut v: tui.View<TuiMsg>,
     bars: [SparkBar],
@@ -469,8 +778,7 @@ pub fn emit_spark_bar_row_spans(
     if plot_w == 0 || bar_rows == 0 { return }
     let empty_col = tui_rgb(EMPTY_CELL)
     let cursor_col = tui_rgb(CURSOR_RGB)
-    let nb = bars.len
-    if nb == 0 {
+    if bars.len == 0 {
         v.span(repeat_ascii(' ', plot_w), .{ foreground: empty_col, background: plot_bg })
         return
     }
@@ -480,77 +788,48 @@ pub fn emit_spark_bar_row_spans(
     let row_lo = row_from_bottom * 8
     let row_hi = row_lo + 8
     let is_bottom_row = ry == bar_rows - 1
+    let finite_max = if std.f64.is_finite(max_bar) && max_bar > 0.0 { max_bar } else { 0.0 }
 
-    if nb <= plot_w {
-        // Spaced or stretched bars when all bars fit cleanly within `plot_w`.
-        let gap: u64 = if plot_w >= nb * 4 { 1 } else { 0 }
-        let raw_bw = if nb > 0 { (plot_w + gap) / nb } else { 1 }
-        let bw_unclamped = if raw_bw > gap { raw_bw - gap } else { 1 }
-        let bw: u64 = if bw_unclamped < 1 { 1 } else if bw_unclamped > 5 { 5 } else { bw_unclamped }
-        let used = nb * bw + (if nb > 1 { (nb - 1) * gap } else { 0 })
-        let left_pad = if plot_w > used { (plot_w - used) / 2 } else { 0 }
-        let right_pad = if plot_w > used + left_pad { plot_w - used - left_pad } else { 0 }
-
-        if left_pad > 0 {
-            v.span(repeat_ascii(' ', left_pad), .{ foreground: empty_col, background: plot_bg })
+    // Fast path when caller already downsampled `bars` to `<= plot_w` (zero per-row resampling).
+    if bars.len <= plot_w {
+        let nb = bars.len
+        let lay = compute_spark_bar_layout(nb, plot_w)
+        if lay.left_pad > 0 {
+            v.span(repeat_ascii(' ', lay.left_pad), .{ foreground: empty_col, background: plot_bg })
         }
         for i in 0..nb {
-            if i > 0 && gap > 0 {
-                v.span(repeat_ascii(' ', gap), .{ foreground: empty_col, background: plot_bg })
+            if i > 0 && lay.gap > 0 {
+                v.span(repeat_ascii(' ', lay.gap), .{ foreground: empty_col, background: plot_bg })
             }
             let b = bars[i]
+            let val = if std.f64.is_finite(b.value) && b.value > 0.0 { b.value } else { 0.0 }
             let col = if b.selected { cursor_col } else { tui_rgb(b.color) }
-            let eighths: u64 = if !std.f64.is_finite(b.value) || !std.f64.is_finite(max_bar) || !(b.value > 0.0) || !(max_bar > 0.0) {
+            let eighths: u64 = if !(val > 0.0) || !(finite_max > 0.0) {
                 0
             } else {
-                let frac = clamp01(b.value / max_bar)
+                let frac = clamp01(val / finite_max)
                 let raw = std.f64.round(frac * total_eighths.to_f64()).to_u64()
                 if raw < 1 { 1 } else if raw > total_eighths { total_eighths } else { raw }
             }
             if eighths >= row_hi {
-                v.span(repeat_glyph(eighth_v_glyph(8u8), bw), .{ foreground: col, background: plot_bg })
+                v.span(repeat_glyph(eighth_v_glyph(8u8), lay.bw), .{ foreground: col, background: plot_bg })
             } else if eighths > row_lo {
                 let frac = (eighths - row_lo).to_u8()
-                v.span(repeat_glyph(eighth_v_glyph(frac), bw), .{ foreground: col, background: plot_bg })
-            } else if is_bottom_row && !(b.value > 0.0) {
+                v.span(repeat_glyph(eighth_v_glyph(frac), lay.bw), .{ foreground: col, background: plot_bg })
+            } else if is_bottom_row && !(val > 0.0) {
                 let tick_col = if b.selected { cursor_col } else { empty_col }
-                v.span(repeat_glyph(eighth_v_glyph(1u8), bw), .{ foreground: tick_col, background: plot_bg })
+                v.span(repeat_glyph(eighth_v_glyph(1u8), lay.bw), .{ foreground: tick_col, background: plot_bg })
             } else {
-                v.span(repeat_ascii(' ', bw), .{ foreground: empty_col, background: plot_bg })
+                v.span(repeat_ascii(' ', lay.bw), .{ foreground: empty_col, background: plot_bg })
             }
         }
-        if right_pad > 0 {
-            v.span(repeat_ascii(' ', right_pad), .{ foreground: empty_col, background: plot_bg })
+        if lay.right_pad > 0 {
+            v.span(repeat_ascii(' ', lay.right_pad), .{ foreground: empty_col, background: plot_bg })
         }
     } else {
-        // Peak-preserving bucket downsampling (`max` per bucket + selection preservation).
+        // Fallback if called directly without pre-downsampling.
         let sampled = downsample_spark_bars(bars, plot_w)
-        let n_s = sampled.len()
-        for i in 0..n_s {
-            let b = sampled[i]
-            let col = if b.selected { cursor_col } else { tui_rgb(b.color) }
-            let eighths: u64 = if !std.f64.is_finite(b.value) || !std.f64.is_finite(max_bar) || !(b.value > 0.0) || !(max_bar > 0.0) {
-                0
-            } else {
-                let frac = clamp01(b.value / max_bar)
-                let raw = std.f64.round(frac * total_eighths.to_f64()).to_u64()
-                if raw < 1 { 1 } else if raw > total_eighths { total_eighths } else { raw }
-            }
-            if eighths >= row_hi {
-                v.span(eighth_v_glyph(8u8), .{ foreground: col, background: plot_bg })
-            } else if eighths > row_lo {
-                let frac = (eighths - row_lo).to_u8()
-                v.span(eighth_v_glyph(frac), .{ foreground: col, background: plot_bg })
-            } else if is_bottom_row && !(b.value > 0.0) {
-                let tick_col = if b.selected { cursor_col } else { empty_col }
-                v.span(eighth_v_glyph(1u8), .{ foreground: tick_col, background: plot_bg })
-            } else {
-                v.span(" ", .{ foreground: empty_col, background: plot_bg })
-            }
-        }
-        if n_s < plot_w {
-            v.span(repeat_ascii(' ', plot_w - n_s), .{ foreground: empty_col, background: plot_bg })
-        }
+        emit_spark_bar_row_spans(mut v, sampled.view_of(), finite_max, plot_w, ry, bar_rows, plot_bg)
     }
 }
 
@@ -586,15 +865,14 @@ pub fn draw_sparkline_panel(
         padding: .x(1),
         clip: true,
     ) { v =>
-        v.on_click(.OpenDayInspector)
-
         if inner_w < 10 {
             v.text("Trend", foreground: muted, width: .Fill)
             return
         }
 
-        let (raw_bars, max_val, peak_day) = build_spark_bars_for_range(range, palette, kind, selected_day_num)
-        let peak_val_str = format_metric_value(max_val, kind)
+        let (raw_bars, max_val, peak_day) = build_spark_bars_for_range(range, palette, true, kind, selected_day_num)
+        let peak_full_str = format_metric_value(max_val, kind)
+        let peak_axis_str = format_compact_metric_value(max_val, kind)
         let title_str = if range.num_days <= 90 { "Daily Trend" } else { "Weekly Trend" }
         let peak_note = if max_val > 0.0 {
             let dt = day_num_to_date(peak_day)
@@ -602,9 +880,9 @@ pub fn draw_sparkline_panel(
             let m_lbl = if m_idx >= 1 && m_idx <= 12 { MONTHS_SHORT[m_idx - 1] } else { "" }
             let d_num = dt.day.to_u64()
             if range.num_days <= 90 {
-                "peak ${peak_val_str} (${m_lbl} ${d_num})"
+                "peak ${peak_full_str} (${m_lbl} ${d_num})"
             } else {
-                "peak ${peak_val_str} (wk ${m_lbl} ${d_num})"
+                "peak ${peak_full_str} (wk ${m_lbl} ${d_num})"
             }
         } else {
             "peak 0"
@@ -613,7 +891,7 @@ pub fn draw_sparkline_panel(
         // Header row: title left, peak right
         let title_w = ui.tokens.str_width_with(title_str, v.width_method)
         let note_w = ui.tokens.str_width_with(peak_note, v.width_method)
-        let short_note = "peak ${peak_val_str}"
+        let short_note = "peak ${peak_axis_str}"
         let short_note_w = ui.tokens.str_width_with(short_note, v.width_method)
 
         v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
@@ -630,35 +908,48 @@ pub fn draw_sparkline_panel(
             }
         }
 
-        // Y-axis + vertical eighth-block plot rows (size Y-axis dynamically so `893.7M` / `$383.24`
-        // display unclipped on `80x24` while preserving plot room on narrow viewports).
-        let peak_cols = ui.tokens.str_width_with(peak_val_str, v.width_method)
-        let desired_axis = peak_cols + 1
-        let clamped_axis: u64 = if desired_axis < 6 { 6 } else if desired_axis > 9 { 9 } else { desired_axis }
-        let max_axis: u64 = if inner_w > 10 { inner_w - 10 } else if inner_w > 4 { inner_w - 4 } else { 0 }
-        let axis_w: u64 = if clamped_axis <= max_axis { clamped_axis } else { max_axis }
-        let plot_w: u64 = if inner_w > axis_w { inner_w - axis_w } else { 0 }
-        let label_cols: u64 = if axis_w > 1 { axis_w - 1 } else { 0 }
+        // Y-axis + vertical eighth-block plot rows (downsample once per chart!).
+        let geom = compute_spark_plot_geometry(avail_cols, peak_axis_str)
+        let plot_bars = if raw_bars.len() > geom.plot_w {
+            downsample_spark_bars(raw_bars.view_of(), geom.plot_w)
+        } else {
+            downsample_spark_bars(raw_bars.view_of(), raw_bars.len())
+        }
         let b_rows = bar_rows.to_u64()
 
         for ry in 0..b_rows {
-            let axis_txt = if ry == 0 {
-                "${pad_left_cols(peak_val_str, label_cols, v.width_method)} "
+            let axis_txt = if geom.axis_w == 0 {
+                ""
+            } else if ry == 0 {
+                "${pad_left_cols(peak_axis_str, geom.label_cols, v.width_method)} "
             } else if ry == b_rows - 1 {
-                "${pad_left_cols("0", label_cols, v.width_method)} "
+                "${pad_left_cols("0", geom.label_cols, v.width_method)} "
             } else {
-                repeat_ascii(' ', axis_w)
+                repeat_ascii(' ', geom.axis_w)
             }
             v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
-                v.span(axis_txt, .{ foreground: muted, background: bg })
-                emit_spark_bar_row_spans(mut v, raw_bars.view_of(), max_val, plot_w, ry, b_rows, plot_bg)
+                if geom.axis_w > 0 {
+                    v.span(axis_txt, .{ foreground: muted, background: bg })
+                }
+                emit_spark_bar_row_spans(mut v, plot_bars.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
             }
         }
     }
 }
 
+priv fn share_overflow_label(omitted_named: u64, unattr_only: bool) -> str {
+    if omitted_named > 0 {
+        "+${omitted_named} more"
+    } else if unattr_only {
+        "+unattr"
+    } else {
+        ""
+    }
+}
+
 /// Overflow-safe Hamilton largest-remainder stacked share bar + width-aware single-line swatch legend.
-/// Borderless 2-row raised strip (`height: .fixed(2)`) so it never wastes vertical space or wraps.
+/// Normalizes segment weights by `max_w` (matching `allocate_bar_widths`) so extreme `1e308` weights
+/// never overflow percentage denominators, and reserves exact display width for `+N more` / `+unattr`.
 pub fn draw_share_bar_panel(
     mut v: tui.View<TuiMsg>,
     range: RangeData,
@@ -672,15 +963,34 @@ pub fn draw_share_bar_panel(
     let empty_col = tui_rgb(EMPTY_CELL)
     let inner_w: u64 = if avail_cols > 2 { avail_cols.to_u64() - 2 } else { 0 }
 
-    let (rows_all, eff_total) = group_entries_for_kind(range, kind)
+    let (rows_all, _) = group_entries_for_kind(range, kind)
+    let pos_rows: u64 = 0
+    for i in 0..rows_all.len() {
+        if std.f64.is_finite(rows_all[i].value) && rows_all[i].value > 0.0 {
+            pos_rows += 1
+        }
+    }
+
     let segs = build_share_segments(range, palette, kind)
     let weights: Vec<f64> = Vec.with_capacity(segs.len())
-    let seg_sum: f64 = 0.0
+    let max_w: f64 = 0.0
     for i in 0..segs.len() {
-        weights.push(segs[i].weight)
-        seg_sum = add_finite_cost(seg_sum, segs[i].weight)
+        let w = segs[i].weight
+        weights.push(w)
+        if std.f64.is_finite(w) && w > max_w {
+            max_w = w
+        }
     }
-    let denom = if seg_sum > eff_total { seg_sum } else { eff_total }
+    let norm_sum: f64 = 0.0
+    if max_w > 0.0 {
+        for i in 0..segs.len() {
+            let w = segs[i].weight
+            if std.f64.is_finite(w) && w > 0.0 {
+                norm_sum += w / max_w
+            }
+        }
+    }
+    let has_data = max_w > 0.0 && std.f64.is_finite(norm_sum) && norm_sum > 0.0
 
     v.col_keyed(
         "share_bar_strip",
@@ -702,7 +1012,7 @@ pub fn draw_share_bar_panel(
         v.rich(width: .Fill, height: .fixed(1), background: strip_bg) { v =>
             v.span("mix ", .{ foreground: muted, background: strip_bg })
             if bar_cols > 0 {
-                if segs.is_empty() || !(denom > 0.0) {
+                if segs.is_empty() || !has_data {
                     v.span(repeat_glyph("━", bar_cols), .{ foreground: empty_col, background: strip_bg })
                 } else {
                     let widths = allocate_bar_widths(weights.view_of(), bar_cols, 1u64)
@@ -722,9 +1032,9 @@ pub fn draw_share_bar_panel(
             }
         }
 
-        // Row 2: Width-aware single-line swatch legend (`● name pct%` + `+N more` overflow collapse)
+        // Row 2: Width-aware single-line swatch legend (`● name pct%` + exact `+N more` / `+unattr`)
         v.rich(width: .Fill, height: .fixed(1), background: strip_bg) { v =>
-            if segs.is_empty() || !(denom > 0.0) {
+            if segs.is_empty() || !has_data {
                 v.span("    (no attributed activity)", .{ foreground: muted, background: strip_bg })
                 return
             }
@@ -745,23 +1055,39 @@ pub fn draw_share_bar_panel(
                     .Messages => (range.group_messages.lookup_str(pk) ?? 0u64).to_f64()
                     .Sessions => (range.group_sessions.lookup_str(pk) ?? 0u64).to_f64()
                 }
-                if pv > 0.0 { named_pos += 1 }
+                if std.f64.is_finite(pv) && pv > 0.0 { named_pos += 1 }
             }
+            let has_synthetic_tail = n_segs > named_pos
+            let unattr_rem = range_unattributed_remainder(range, kind)
             let shown_segs: u64 = 0
             let shown_named: u64 = 0
-            let has_synthetic_tail = n_segs > named_pos
 
             for i in 0..n_segs {
                 let seg = segs[i]
-                let pct: u64 = std.f64.round(clamp01(seg.weight / denom) * 100.0).to_u64()
+                let share = if std.f64.is_finite(seg.weight) && seg.weight > 0.0 {
+                    clamp01((seg.weight / max_w) / norm_sum)
+                } else {
+                    0.0
+                }
+                let pct: u64 = std.f64.round(share * 100.0).to_u64()
                 let pct_txt = " ${pct}%"
                 let name = fit_display_text(seg.label, max_name_w, v.width_method)
                 let name_w = ui.tokens.str_width_with(name, v.width_method)
                 let pct_w = ui.tokens.str_width_with(pct_txt, v.width_method)
                 let gap_w: u64 = if shown_segs > 0 { 2 } else { 0 }
                 let item_w = gap_w + 2 + name_w + pct_w // "● " = 2 cells
-                let has_more_after = i + 1 < n_segs
-                let reserve: u64 = if has_more_after { 10 } else { 0 }
+                let is_tail = has_synthetic_tail && i + 1 == n_segs
+
+                // Exact width reservation for the overflow indicator that would follow if we stop after `i`.
+                let reserve: u64 = if i + 1 < n_segs {
+                    let next_named = shown_named + (if is_tail { 0 } else { 1 })
+                    let rem_named = if pos_rows > next_named { pos_rows - next_named } else { 0 }
+                    let rem_unattr_only = rem_named == 0 && has_synthetic_tail && unattr_rem > 0.0
+                    let rlbl = share_overflow_label(rem_named, rem_unattr_only)
+                    if rlbl.is_empty() { 0 } else { 2 + ui.tokens.str_width_with(rlbl, v.width_method) }
+                } else {
+                    0
+                }
 
                 if used_w + item_w + reserve > inner_w {
                     break
@@ -774,30 +1100,24 @@ pub fn draw_share_bar_panel(
                 v.span(pct_txt, .{ foreground: muted, background: strip_bg })
                 used_w += item_w
                 shown_segs += 1
-                let is_tail = has_synthetic_tail && i + 1 == n_segs
                 if !is_tail {
                     shown_named += 1
                 }
             }
 
             if shown_segs < n_segs {
-                let omitted_groups: u64 = if rows_all.len() > shown_named {
-                    rows_all.len() - shown_named
-                } else {
-                    n_segs - shown_segs
-                }
-                let more_txt = if omitted_groups > 0 {
-                    "+${omitted_groups} more"
-                } else {
-                    "+unattr"
-                }
-                let gap_w: u64 = if shown_segs > 0 { 2 } else { 0 }
-                let more_w = ui.tokens.str_width_with(more_txt, v.width_method)
-                if used_w + gap_w + more_w <= inner_w {
-                    if gap_w > 0 {
-                        v.span("  ", .{ foreground: muted, background: strip_bg })
+                let omitted_named: u64 = if pos_rows > shown_named { pos_rows - shown_named } else { 0 }
+                let unattr_only = omitted_named == 0 && has_synthetic_tail && unattr_rem > 0.0
+                let more_txt = share_overflow_label(omitted_named, unattr_only)
+                if !more_txt.is_empty() {
+                    let gap_w: u64 = if shown_segs > 0 { 2 } else { 0 }
+                    let more_w = ui.tokens.str_width_with(more_txt, v.width_method)
+                    if used_w + gap_w + more_w <= inner_w {
+                        if gap_w > 0 {
+                            v.span("  ", .{ foreground: muted, background: strip_bg })
+                        }
+                        v.span(more_txt, .{ foreground: muted, background: strip_bg })
                     }
-                    v.span(more_txt, .{ foreground: muted, background: strip_bg })
                 }
             }
         }

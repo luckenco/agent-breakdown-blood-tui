@@ -786,16 +786,30 @@ pub struct SparkBar {
     pub value: f64
     pub color: Rgb
     pub selected: bool = false
+    pub day_num: i64 = 0
 }
 
-/// Peak-preserving bucket downsampling when `bars.len > max_bars`, carrying `selected` if any
-/// day in the bucket is selected so the active cursor highlight is never lost.
+priv fn finite_nonneg_bar_val(v: f64) -> f64 {
+    if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+/// Peak-preserving bucket downsampling when `bars.len > max_bars`, normalizing non-finite/negative
+/// values to `0.0` so `NaN`/`Inf` never corrupts bucket peaks, and carrying `selected` if any day
+/// in the bucket is selected so the active cursor highlight is never lost.
 /// Returns `[]` when `max_bars == 0` or `bars.len == 0`, and uses overflow-safe bucket bounds.
 pub fn downsample_spark_bars(bars: [SparkBar], max_bars: u64) -> Vec<SparkBar> {
     if max_bars == 0 || bars.len == 0 { return [] }
     if bars.len <= max_bars {
         let out: Vec<SparkBar> = Vec.with_capacity(bars.len)
-        for i in 0..bars.len { out.push(bars[i]) }
+        for i in 0..bars.len {
+            let b = bars[i]
+            out.push(SparkBar {
+                value: finite_nonneg_bar_val(b.value),
+                color: b.color,
+                selected: b.selected,
+                day_num: b.day_num,
+            })
+        }
         return out
     }
     let out: Vec<SparkBar> = Vec.with_capacity(max_bars)
@@ -806,12 +820,15 @@ pub fn downsample_spark_bars(bars: [SparkBar], max_bars: u64) -> Vec<SparkBar> {
         let step = q + (if b < r { 1 } else { 0 })
         let hi = lo + step
         let peak = bars[lo]
-        let any_sel = bars[lo].selected
+        peak.value = finite_nonneg_bar_val(peak.value)
+        let any_sel = peak.selected
         for j in (lo + 1)..hi {
             if j < bars.len {
+                let cand_v = finite_nonneg_bar_val(bars[j].value)
                 if bars[j].selected { any_sel = true }
-                if bars[j].value > peak.value {
+                if cand_v > peak.value {
                     peak = bars[j]
+                    peak.value = cand_v
                 }
             }
         }
