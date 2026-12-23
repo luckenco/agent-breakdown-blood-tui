@@ -235,6 +235,38 @@ pub fn graph_metric_for_range(range: RangeData, requested: Metric) -> GraphMetri
     GraphMetric { kind: .Sessions, max_val: mx, denom: std.f64.log1p(mx) }
 }
 
+/// Exact 128-bit unsigned accumulator so sums of `u64` counts never saturate or lose precision.
+@derive(Copy, Eq)
+priv struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+priv fn u128_zero() -> U128 { U128 { hi: 0, lo: 0 } }
+priv fn u128_from_u64(v: u64) -> U128 { U128 { hi: 0, lo: v } }
+
+@overflow(wrap)
+priv fn u128_add_u64(a: U128, b: u64) -> U128 {
+    let lo = a.lo + b
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    U128 { hi: a.hi + carry, lo }
+}
+
+priv fn u128_gt(a: U128, b: U128) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+}
+
+@overflow(wrap)
+priv fn u128_sub_clamped(a: U128, b: U128) -> U128 {
+    if !u128_gt(a, b) { return u128_zero() }
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    U128 { hi: a.hi - b.hi - borrow, lo: a.lo - b.lo }
+}
+
+priv fn u128_to_f64(a: U128) -> f64 {
+    a.hi.to_f64() * 18446744073709551616.0 + a.lo.to_f64()
+}
+
 pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF64>, f64) {
     let entries: Vec<KeyValueF64> = []
     let eff_total: f64 = match kind {
@@ -251,32 +283,35 @@ pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF6
         .Tokens => {
             let ks = range.group_tokens.keys_view()
             let vs = range.group_tokens.values_view()
-            let gsum: u64 = 0
+            let gsum = u128_zero()
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
-                gsum = sat_add_u64(gsum, vs[i])
+                gsum = u128_add_u64(gsum, vs[i])
             }
-            (if gsum > range.total_tokens { gsum } else { range.total_tokens }).to_f64()
+            let tot = u128_from_u64(range.total_tokens)
+            u128_to_f64(if u128_gt(gsum, tot) { gsum } else { tot })
         }
         .Messages => {
             let ks = range.group_messages.keys_view()
             let vs = range.group_messages.values_view()
-            let gsum: u64 = 0
+            let gsum = u128_zero()
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
-                gsum = sat_add_u64(gsum, vs[i])
+                gsum = u128_add_u64(gsum, vs[i])
             }
-            (if gsum > range.total_messages { gsum } else { range.total_messages }).to_f64()
+            let tot = u128_from_u64(range.total_messages)
+            u128_to_f64(if u128_gt(gsum, tot) { gsum } else { tot })
         }
         .Sessions => {
             let ks = range.group_sessions.keys_view()
             let vs = range.group_sessions.values_view()
-            let gsum: u64 = 0
+            let gsum = u128_zero()
             for i in 0..ks.len {
                 entries.push(KeyValueF64 { key: ks[i].clone(), value: vs[i].to_f64() })
-                gsum = sat_add_u64(gsum, vs[i])
+                gsum = u128_add_u64(gsum, vs[i])
             }
-            (if gsum > range.sessions { gsum } else { range.sessions }).to_f64()
+            let tot = u128_from_u64(range.sessions)
+            u128_to_f64(if u128_gt(gsum, tot) { gsum } else { tot })
         }
     }
     entries.sort_by { a, b =>
@@ -393,28 +428,28 @@ pub fn unattributed_remainder(total: f64, group_sum: f64, kind: Metric) -> f64 {
 }
 
 /// Exact unattributed remainder for `range` and `kind`:
-/// - Integer metrics (`.Tokens`, `.Messages`, `.Sessions`) sum in exact `u64` so values above
-///   `2^53` never suffer `f64` rounding drift.
+/// - Integer metrics (`.Tokens`, `.Messages`, `.Sessions`) sum in exact `U128` so sums of `u64`
+///   values never saturate or suffer `f64` rounding drift.
 /// - `.Cost` applies relative epsilon tolerance (`max(1e-12, total * 1e-9)`).
 pub fn range_unattributed_remainder(range: RangeData, kind: Metric) -> f64 {
     match kind {
         .Tokens => {
             let vs = range.group_tokens.values_view()
-            let sum: u64 = 0
-            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
-            if range.total_tokens > sum { (range.total_tokens - sum).to_f64() } else { 0.0 }
+            let sum = u128_zero()
+            for i in 0..vs.len { sum = u128_add_u64(sum, vs[i]) }
+            u128_to_f64(u128_sub_clamped(u128_from_u64(range.total_tokens), sum))
         }
         .Messages => {
             let vs = range.group_messages.values_view()
-            let sum: u64 = 0
-            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
-            if range.total_messages > sum { (range.total_messages - sum).to_f64() } else { 0.0 }
+            let sum = u128_zero()
+            for i in 0..vs.len { sum = u128_add_u64(sum, vs[i]) }
+            u128_to_f64(u128_sub_clamped(u128_from_u64(range.total_messages), sum))
         }
         .Sessions => {
             let vs = range.group_sessions.values_view()
-            let sum: u64 = 0
-            for i in 0..vs.len { sum = sat_add_u64(sum, vs[i]) }
-            if range.sessions > sum { (range.sessions - sum).to_f64() } else { 0.0 }
+            let sum = u128_zero()
+            for i in 0..vs.len { sum = u128_add_u64(sum, vs[i]) }
+            u128_to_f64(u128_sub_clamped(u128_from_u64(range.sessions), sum))
         }
         .Cost => {
             let vs = range.group_cost.values_view()
@@ -425,8 +460,9 @@ pub fn range_unattributed_remainder(range: RangeData, kind: Metric) -> f64 {
     }
 }
 
-/// Build ordered stacked share segments using exact `u64` attribution for integer metrics and
-/// relative-epsilon tolerance for `.Cost` so unattributed remainder is represented accurately.
+/// Build ordered stacked share segments using exact `U128` attribution for integer metrics and
+/// relative-epsilon tolerance for `.Cost` so unattributed and overflow `"other"` remainders are
+/// represented accurately without `u64` saturation or `f64` precision loss.
 pub fn build_share_segments(
     range: RangeData,
     palette: Palette,
@@ -436,24 +472,24 @@ pub fn build_share_segments(
     let segs: Vec<ShareSegment> = []
 
     let covered_f: f64 = 0.0
-    let covered_u: u64 = 0
+    let covered_u = u128_zero()
     for i in 0..palette.ordered_keys.len() {
         let k = palette.ordered_keys[i]
         let val: f64 = match kind {
             .Cost => range.group_cost.lookup_str(k) ?? 0.0
             .Tokens => {
                 let u = range.group_tokens.lookup_str(k) ?? 0
-                covered_u = sat_add_u64(covered_u, u)
+                covered_u = u128_add_u64(covered_u, u)
                 u.to_f64()
             }
             .Messages => {
                 let u = range.group_messages.lookup_str(k) ?? 0
-                covered_u = sat_add_u64(covered_u, u)
+                covered_u = u128_add_u64(covered_u, u)
                 u.to_f64()
             }
             .Sessions => {
                 let u = range.group_sessions.lookup_str(k) ?? 0
-                covered_u = sat_add_u64(covered_u, u)
+                covered_u = u128_add_u64(covered_u, u)
                 u.to_f64()
             }
         }
@@ -477,21 +513,21 @@ pub fn build_share_segments(
         match kind {
             .Tokens => {
                 let vs = range.group_tokens.values_view()
-                let gsum: u64 = 0
-                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
-                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+                let gsum = u128_zero()
+                for i in 0..vs.len { gsum = u128_add_u64(gsum, vs[i]) }
+                u128_to_f64(u128_sub_clamped(gsum, covered_u))
             }
             .Messages => {
                 let vs = range.group_messages.values_view()
-                let gsum: u64 = 0
-                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
-                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+                let gsum = u128_zero()
+                for i in 0..vs.len { gsum = u128_add_u64(gsum, vs[i]) }
+                u128_to_f64(u128_sub_clamped(gsum, covered_u))
             }
             .Sessions => {
                 let vs = range.group_sessions.values_view()
-                let gsum: u64 = 0
-                for i in 0..vs.len { gsum = sat_add_u64(gsum, vs[i]) }
-                if gsum > covered_u { (gsum - covered_u).to_f64() } else { 0.0 }
+                let gsum = u128_zero()
+                for i in 0..vs.len { gsum = u128_add_u64(gsum, vs[i]) }
+                u128_to_f64(u128_sub_clamped(gsum, covered_u))
             }
             .Cost => {
                 let vs = range.group_cost.values_view()

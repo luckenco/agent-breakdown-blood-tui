@@ -629,9 +629,11 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
     assert state.mode_idx == 1
 
     // B2: Real routed TestApp.click on background KPI area while modal open does NOT mutate metric,
-    // and backdrop click outside the centered overlay dispatches CloseModal!
+    // and backdrop click outside the centered overlay explicitly dispatches CloseModal!
     let kpi_id = tui.Id.root().child("root").child("kpis").child("kpi_cost")
-    if app.rt.node_rect(kpi_id) is .Some(kr) {
+    let kpi_rect_opt = app.rt.node_rect(kpi_id)
+    assert kpi_rect_opt is .Some(_)
+    if kpi_rect_opt is .Some(kr) {
         if app.click(kr.x + 1, kr.y + 1) is .Some(mi) {
             if app.rt.msg_at(mi) is .Some(m) {
                 let _ = tui_state_update(mut state, move m)
@@ -639,13 +641,15 @@ test "B1+B2 regression: routed Down->Enter, Tab->Enter, visible modals, click is
         }
         assert state.mode_idx == 1
     }
-    // Re-open ModelDetail if backdrop click closed it, then verify explicit backdrop click at (1, 1) closes it
+    // Re-open ModelDetail if backdrop click closed it, then verify explicit backdrop click at (1, 1) emits CloseModal
     state.modal = .ModelDetail { row_idx: 1 }
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
     let bd_msg = app.click(1u16, 1u16)
     assert bd_msg is .Some(_)
     if bd_msg is .Some(mi) {
-        if app.rt.msg_at(mi) is .Some(m) {
+        let m_opt = app.rt.msg_at(mi)
+        assert m_opt is .Some(.CloseModal)
+        if m_opt is .Some(m) {
             let _ = tui_state_update(mut state, move m)
         }
     }
@@ -789,6 +793,38 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     }
     let cli_tok = render_cli_once_ascii(ranges, 0, 0, "all", .Model, 96)
     assert !cli_tok.contains("unattributed")
+
+    // Exact U128 accumulation: 7 groups of 2^62 tokens (sum = 7*2^62 > u64::MAX) MUST preserve
+    // the 7th group in "other (+1)" and report exact 7*2^62 effective total!
+    let huge: u64 = 1u64 << 62
+    let s_huge = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["m/1", "m/2", "m/3", "m/4", "m/5", "m/6", "m/7"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 7,
+            tokens: std.u64.MAX,
+            total_cost: 0.0,
+            by_model: [
+                ModelDayStats { model: "m/1", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/2", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/3", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/4", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/5", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/6", messages: 1, tokens: huge, cost: 0.0 },
+                ModelDayStats { model: "m/7", messages: 1, tokens: huge, cost: 0.0 },
+            ],
+        }],
+    }
+    let r_huge = build_all_ranges([s_huge], today, "all", .Model)
+    let (_, eff_huge) = group_entries_for_kind(r_huge.r7, .Tokens)
+    assert eff_huge > (huge.to_f64() * 6.5)
+    let pal_huge = choose_palette(r_huge.r7, .Tokens, .Model, 6)
+    let segs_huge = build_share_segments(r_huge.r7, pal_huge, .Tokens)
+    assert segs_huge.len() == 7
+    assert segs_huge[6].label == "other (+1)"
+    assert segs_huge[6].weight == huge.to_f64()
 }
 
 test "B8 regression: sparkline downsampling handles zero width, peaks, selected non-peak, and uneven buckets" {
