@@ -881,7 +881,7 @@ priv fn draw_breakdown_table(
             let msg_n = range.group_messages.lookup_str(k) ?? 0
             let tok_n = range.group_tokens.lookup_str(k) ?? 0
             let raw_cost = range.group_cost.lookup_str(k) ?? 0.0
-            let pct: u64 = if total > 0.0 { std.f64.round((row.value / total) * 100.0).to_u64() } else { 0 }
+            let pct: u64 = std.f64.round(normalized_share_ratio(row.value, rows_all.view_of(), total) * 100.0).to_u64()
             let sel = i == s.table.selected
             let row_bg = if sel { sel_bg } else { card_bg }
             let prefix = if sel { "▸" } else { " " }

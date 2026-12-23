@@ -24,7 +24,7 @@ priv struct DayBreakdownRow {
     pub sort_val: f64
 }
 
-priv fn collect_day_breakdown(day: RangeDay, kind: Metric) -> (Vec<DayBreakdownRow>, f64) {
+priv fn collect_day_breakdown(day: RangeDay, kind: Metric) -> (Vec<DayBreakdownRow>, Vec<KeyValueF64>, f64) {
     let seen: Map<str, bool> = Map.new()
     let keys: Vec<str> = []
 
@@ -58,7 +58,6 @@ priv fn collect_day_breakdown(day: RangeDay, kind: Metric) -> (Vec<DayBreakdownR
     }
 
     let rows: Vec<DayBreakdownRow> = Vec.with_capacity(keys.len())
-    let group_sum: f64 = 0.0
     for i in 0..keys.len() {
         let k = keys[i]
         let toks = day.tokens_by_key.lookup_str(k) ?? 0u64
@@ -71,7 +70,6 @@ priv fn collect_day_breakdown(day: RangeDay, kind: Metric) -> (Vec<DayBreakdownR
             .Messages => msgs.to_f64()
             .Sessions => sess.to_f64()
         }
-        group_sum = add_finite_cost(group_sum, sv)
         rows.push(DayBreakdownRow {
             key: k.clone(),
             tokens: toks,
@@ -100,9 +98,12 @@ priv fn collect_day_breakdown(day: RangeDay, kind: Metric) -> (Vec<DayBreakdownR
         }
     }
 
+    let day_entries: Vec<KeyValueF64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        day_entries.push(KeyValueF64 { key: rows[i].key.clone(), value: rows[i].sort_val })
+    }
     let day_total = day_metric_value(day, kind)
-    let denom = if group_sum > day_total { group_sum } else { day_total }
-    (move rows, denom)
+    (move rows, move day_entries, day_total)
 }
 
 /// Compute clamped modal dimensions matching `tui.kit.modal`'s actual horizontal padding (`pad_x = 1`
@@ -163,7 +164,7 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
     let muted = tui_rgb(TEXT_MUTED_RGB)
     let cost_col = tui_rgb(metric_accent_rgb(.Cost))
 
-    let (rows, denom) = collect_day_breakdown(day, kind)
+    let (rows, day_entries, day_total) = collect_day_breakdown(day, kind)
     let has_activity = day.tokens > 0 || day.sessions > 0 || day.messages > 0 || day.total_cost > 0.0
 
     tui.kit.modal(mut v, "day_inspector_modal", title, tui.Overlay {
@@ -344,7 +345,7 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
                 for i in 0..show_n {
                     let r = rows[i]
                     let rgb = palette.key_colors.lookup_str(r.key) ?? palette.other_color
-                    let pct: u64 = if denom > 0.0 { std.f64.round(clamp01(r.sort_val / denom) * 100.0).to_u64() } else { 0 }
+                    let pct: u64 = std.f64.round(normalized_share_ratio(r.sort_val, day_entries.view_of(), day_total) * 100.0).to_u64()
                     let pct_str = "${pct}%"
 
                     v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>
@@ -467,7 +468,7 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
     let sess = range.group_sessions.lookup_str(key) ?? 0u64
     let msgs = range.group_messages.lookup_str(key) ?? 0u64
     let cost = range.group_cost.lookup_str(key) ?? 0.0
-    let share_pct: f64 = if total > 0.0 { clamp01(row.value / total) * 100.0 } else { 0.0 }
+    let share_pct: f64 = normalized_share_ratio(row.value, rows_all.view_of(), total) * 100.0
     let tok_per_msg: f64 = if msgs > 0 { toks.to_f64() / msgs.to_f64() } else { 0.0 }
     let tok_per_msg_u: u64 = if std.f64.is_finite(tok_per_msg) && tok_per_msg > 0.0 {
         std.f64.round(tok_per_msg).to_u64()

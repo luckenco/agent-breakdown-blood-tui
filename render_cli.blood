@@ -194,7 +194,7 @@ pub fn render_cli_once_ascii(
         } else {
             ansi_dim(pad_left("$0.00", 10))
         }
-        let pct: u64 = if total > 0.0 { std.f64.round((val / total) * 100.0).to_u64() } else { 0 }
+        let pct: u64 = std.f64.round(normalized_share_ratio(val, rows_all.view_of(), total) * 100.0).to_u64()
         let share_text = pad_left("${pct}%", 6)
         let safe_k = sanitize_display_text(k)
         let disp_k = if safe_k.len() > key_w {

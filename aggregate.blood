@@ -838,6 +838,33 @@ pub fn downsample_spark_bars(bars: [SparkBar], max_bars: u64) -> Vec<SparkBar> {
     out
 }
 
+/// Overflow-safe share fraction in `[0.0, 1.0]` for `val` against `entries` and `raw_total`.
+/// Normalizes positive finite values by `max(max_entry, raw_total)` before summing so even
+/// `1e308 + 1e308` cost entries produce exact `0.5` (`50%`) without `f64` sum overflow while
+/// preserving unattributed remainder denominators (e.g. `1` attributed out of `10` total -> `0.1`).
+pub fn normalized_share_ratio(val: f64, entries: [KeyValueF64], raw_total: f64) -> f64 {
+    if !std.f64.is_finite(val) || !(val > 0.0) { return 0.0 }
+    let max_v: f64 = if std.f64.is_finite(raw_total) && raw_total > 0.0 { raw_total } else { 0.0 }
+    if val > max_v { max_v = val }
+    for i in 0..entries.len {
+        let e = entries[i].value
+        if std.f64.is_finite(e) && e > max_v { max_v = e }
+    }
+    if !(max_v > 0.0) { return 0.0 }
+    let gsum_norm: f64 = 0.0
+    for i in 0..entries.len {
+        let e = entries[i].value
+        if std.f64.is_finite(e) && e > 0.0 {
+            gsum_norm += e / max_v
+        }
+    }
+    let tot_norm: f64 = if std.f64.is_finite(raw_total) && raw_total > 0.0 { raw_total / max_v } else { 0.0 }
+    let denom_norm = if gsum_norm > tot_norm { gsum_norm } else { tot_norm }
+    if !(denom_norm > 0.0) { return 0.0 }
+    let r = (val / max_v) / denom_norm
+    if r > 1.0 { 1.0 } else if r < 0.0 { 0.0 } else { r }
+}
+
 pub fn format_metric_value(val: f64, kind: Metric) -> str {
     if !std.f64.is_finite(val) || !(val > 0.0) {
         return if kind is .Cost { "$0.00" } else { "0" }
