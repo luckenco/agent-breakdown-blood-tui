@@ -3,53 +3,40 @@ namespace agent_breakdown_blood_tui
 /// Hard per-line memory ceiling (64 MiB) for streaming JSONL/zstd scanners.
 pub const MAX_LINE_BYTES: u64 = 67_108_864
 
-pub struct FileEntryMeta {
-    pub path: str
-    pub mtime_ns: i64
-    pub size: u64
-}
-
 /// Escape-aware JSON object key comparison (handles `\uXXXX` and other RFC 8259 escapes).
 pub fn json_key_eq(raw: [u8], want: str) -> bool {
     std.json.key_eq(raw, want)
 }
 
-pub fn bytes_contains_str(hay: [u8], needle: str) -> bool {
-    let nlen = needle.len()
-    if nlen == 0 { return true }
-    if hay.len < nlen { return false }
-    let first = needle.byte(0)
-    let limit = hay.len - nlen
-    let i: u64 = 0
-    while i <= limit {
-        if hay[i] == first {
-            let ok = for j in 1..nlen {
-                if hay[i + j] != needle.byte(j) {
-                    break false
-                }
-            } else {
-                true
-            }
-            if ok { return true }
-        }
-        i += 1
+/// Validate while extracting fields. Only commit the record if the whole object succeeds:
+/// next_field validates each value and the closing brace, at_end rejects trailing tokens.
+@inline(always)
+pub fn visit_json_fields(
+    obj: std.json.Cursor,
+    visit: |std.json.Field| -> () from { visit },
+) -> bool {
+    let cur = obj
+    while (cur.next_field() catch { std.json.Bad { .. } => return false }) is .Some(field) {
+        visit(field)
     }
-    false
+    cur.at_end()
 }
 
-/// Strictly parse and validate a complete RFC 8259 JSON object with no trailing tokens.
-/// Rejects truncated JSON (`{`, `{"a":1`) and trailing garbage (`{"a":1} junk`).
-pub fn parse_strict_json_object(bytes: [u8]) -> Option<std.json.Cursor> {
+/// For random access or callers that need validation before the first field (pricing),
+/// keep the bounded, already validated cursor returned by next_doc.
+pub fn with_strict_json_object(
+    bytes: [u8],
+    visit: |std.json.Cursor| -> () from { visit },
+) {
     let c = std.json.Cursor.new(bytes)
-    let is_obj: bool = {
-        let doc = c.next_doc() catch { std.json.Bad { .. } => return .None }
-        let .Some(obj) = doc else { return .None }
-        let k = obj.kind() catch { std.json.Bad { .. } => return .None }
-        k is .Object
-    }
-    if !is_obj { return .None }
-    if !c.at_end() { return .None }
-    .Some(std.json.Cursor.new(bytes))
+    let doc = c.next_doc() catch { std.json.Bad { .. } => return }
+    let .Some(obj) = doc else { return }
+    let k = obj.kind() catch { std.json.Bad { .. } => return }
+    if !(k is .Object) { return }
+    // obj borrows c, so check the tail from its validated span rather than advancing c.
+    let raw = obj.raw() catch { std.json.Bad { .. } => return }
+    let end = std.json.skip_ws(bytes, 0) + raw.len
+    if std.json.skip_ws(bytes, end) == bytes.len { visit(obj) }
 }
 
 /// Stat a path distinguishing genuine absence (`NotFound`/`NotDir` -> `(true, .None)`) from
@@ -77,56 +64,6 @@ pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     ex
 }
 
-priv fn feed_stream_lines(
-    chunk: [u8],
-    mut line_buf: std.bytes.Bytes,
-    mut skip_oversized: bool,
-    mut had_oversized: bool,
-    on_line: |[u8]| -> () from { on_line },
-) {
-    let start: u64 = 0
-    for i in 0..chunk.len {
-        if chunk[i] == '\n' {
-            if skip_oversized {
-                line_buf.clear()
-                skip_oversized = false
-            } else if line_buf.is_empty() {
-                let seg = chunk[start..i]
-                let end = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
-                if end > MAX_LINE_BYTES {
-                    had_oversized = true
-                } else if end > 0 {
-                    on_line(seg[0..end])
-                }
-            } else {
-                let seg = chunk[start..i]
-                if line_buf.len() + seg.len <= MAX_LINE_BYTES {
-                    line_buf.push_bytes(seg)
-                    let v = line_buf.view_of()
-                    let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
-                    if end > 0 {
-                        on_line(v[0..end])
-                    }
-                } else {
-                    had_oversized = true
-                }
-                line_buf.clear()
-            }
-            start = i + 1
-        }
-    }
-    if start < chunk.len && !skip_oversized {
-        let tail = chunk[start..chunk.len]
-        if line_buf.len() + tail.len > MAX_LINE_BYTES {
-            line_buf.clear()
-            skip_oversized = true
-            had_oversized = true
-        } else {
-            line_buf.push_bytes(tail)
-        }
-    }
-}
-
 /// Maximum decompressed bytes permitted from a single `.zst` stream (512 MiB).
 pub const MAX_ZSTD_OUT_BYTES: u64 = 536_870_912
 
@@ -139,58 +76,8 @@ pub fn for_each_line_file_capped(
     max_zstd_out: u64,
     on_line: |[u8]| -> () from { on_line },
 ) -> bool needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
-    defer std.sys.Fs.close_quiet(move fd)
-
-    let chunk_buf = std.bytes.Bytes.with_capacity(65536)
-    let line_buf = std.bytes.Bytes.with_capacity(8192)
-    let skip_oversized = false
-    let had_oversized = false
-
-    if path.ends_with(".zst") {
-        let opts = std.compress.zstd.DecodeOptions {
-            max_out: max_zstd_out,
-            max_window: 33_554_432,
-            reject_large_window: false,
-        }
-        let dec = std.compress.zstd.Decoder.with_options(opts)
-        let total_out: u64 = 0
-        loop {
-            chunk_buf.clear()
-            let n = std.sys.Fs.read_some(fd, mut chunk_buf) catch { std.sys.IoError { .. } => return false }
-            if n == 0 { break }
-            let slice = chunk_buf.view_of()
-            let off: u64 = 0
-            while off < slice.len {
-                let (consumed, written) = dec.drain_with(slice[off..slice.len], 262_144) { out_chunk =>
-                    feed_stream_lines(out_chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
-                } catch {
-                    _ => return false
-                }
-                if (consumed == 0 && written == 0) || written > max_zstd_out - total_out { return false }
-                total_out += written
-                off += consumed
-            }
-        }
-        let fin_total = dec.finish_with { out_chunk =>
-            feed_stream_lines(out_chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
-        } catch {
-            _ => return false
-        }
-        if fin_total > max_zstd_out { return false }
-    } else {
-        loop {
-            chunk_buf.clear()
-            let n = std.sys.Fs.read_some(fd, mut chunk_buf) catch { std.sys.IoError { .. } => return false }
-            if n == 0 { break }
-            feed_stream_lines(chunk_buf.view_of(), mut line_buf, mut skip_oversized, mut had_oversized, on_line)
-        }
-    }
-
-    if !skip_oversized && !line_buf.is_empty() {
-        flush_final_line(line_buf, on_line)
-    }
-    !had_oversized
+    let scratch = ScanScratch.new_light()
+    for_each_line_file_with(path, max_zstd_out, mut scratch, on_line)
 }
 
 /// Stream a plain `.jsonl` or zstd-compressed `.jsonl.zst` file line-by-line with the default
@@ -200,78 +87,6 @@ pub fn for_each_line_file(
     on_line: |[u8]| -> () from { on_line },
 ) -> bool needs { std.sys.Fs } {
     for_each_line_file_capped(path, MAX_ZSTD_OUT_BYTES, on_line)
-}
-
-priv fn flush_final_line(
-    line_buf: std.bytes.Bytes,
-    on_line: |[u8]| -> () from { on_line },
-) {
-    let v = line_buf.view_of()
-    let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
-    if end > 0 {
-        on_line(v[0..end])
-    }
-}
-
-/// Walk a directory tree in deterministic parent-before-descendant order, collecting regular files
-/// matching `.jsonl` or `.jsonl.zst` whose local mtime day is `>= start_cutoff_day`.
-/// Returns `(all_ok, files)` where `all_ok` is `false` if any non-`NotFound` directory/stat error occurred.
-pub fn walk_jsonl_files(root: str, tz: time.TimeZone, start_cutoff_day: i64) -> (bool, Vec<FileEntryMeta>) needs { std.sys.Fs } {
-    let out: Vec<FileEntryMeta> = []
-    let (root_ok, root_ex) = fs_exists_checked(root)
-    if !root_ok { return (false, out) }
-    if !root_ex { return (true, out) }
-
-    let all_ok = true
-    let stack: Vec<str> = [root.clone()]
-    while !stack.is_empty() {
-        let dir = stack.pop() catch { std.NotFound => break }
-        let entries = match (try std.sys.Fs.list(dir)) {
-            .Ok(es) => es
-            .Err(e) => {
-                if !(e.kind is .NotFound || e.kind is .NotDir) { all_ok = false }
-                continue
-            }
-        }
-        let file_names: Vec<str> = []
-        let sub_dirs: Vec<str> = []
-        for i in 0..entries.len() {
-            match entries[i].kind {
-                .Dir => sub_dirs.push(entries[i].name.clone())
-                .File => {
-                    if entries[i].name.ends_with(".jsonl") || entries[i].name.ends_with(".jsonl.zst") {
-                        file_names.push(entries[i].name.clone())
-                    }
-                }
-                _ => {}
-            }
-        }
-        file_names.sort()
-        sub_dirs.sort()
-        for i in 0..file_names.len() {
-            let full = std.path.join(dir, file_names[i])
-            let (st_ok, st_opt) = stat_checked(full)
-            if !st_ok {
-                all_ok = false
-                continue
-            }
-            let .Some(st) = st_opt else { continue }
-            let day = timestamp_to_local_day_num(tz, st.modified)
-            if day >= start_cutoff_day {
-                out.push(FileEntryMeta {
-                    path: full,
-                    mtime_ns: st.modified.ns,
-                    size: st.len,
-                })
-            }
-        }
-        let s_idx = sub_dirs.len()
-        while s_idx > 0 {
-            s_idx -= 1
-            stack.push(std.path.join(dir, sub_dirs[s_idx]))
-        }
-    }
-    (all_ok, move out)
 }
 
 /// Extract a positive finite f64 from a JSON cursor (number or numeric string, matching JS `firstNumber`).
@@ -299,24 +114,6 @@ pub fn cursor_opt_str(c: std.json.Cursor) -> Option<str> {
     .Some(s)
 }
 
-/// Extract a timestamp in Unix ms from a JSON cursor (handles numeric ms or ISO string in `tz`).
-pub fn cursor_timestamp_ms(c: std.json.Cursor, tz: time.TimeZone) -> Option<i64> {
-    let k = c.kind() catch { std.json.Bad { .. } => return .None }
-    match k {
-        .Number => {
-            let v = c.as_f64() catch { std.json.Bad { .. } => return .None }
-            if !std.f64.is_finite(v) { return .None }
-            if v < -8_000_000_000_000.0 || v > 8_000_000_000_000.0 { return .None }
-            .Some(v.to_i64())
-        }
-        .Str => {
-            let s = c.as_str() catch { std.json.Bad { .. } => return .None }
-            parse_iso_to_ms_in_tz(s, tz)
-        }
-        _ => .None
-    }
-}
-
 /// Return byte range `[start, end)` of next non-empty line in `data` starting at `pos`, updating `pos`.
 @derive(Copy)
 pub struct LineSpan {
@@ -325,19 +122,9 @@ pub struct LineSpan {
 }
 
 pub fn next_nonempty_line(data: [u8], mut pos: u64) -> Option<LineSpan> {
-    let n = data.len
-    while pos < n {
+    while pos < data.len {
         let start = pos
-        while pos < n && data[pos] != '\n' {
-            pos += 1
-        }
-        let end = pos
-        if pos < n && data[pos] == '\n' {
-            pos += 1
-        }
-        if end > start && data[end - 1] == '\r' {
-            end -= 1
-        }
+        let end = std.bytes.next_line(data, mut pos)
         if end > start {
             return .Some(LineSpan { start, end })
         }

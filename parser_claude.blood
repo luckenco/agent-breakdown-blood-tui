@@ -1,6 +1,5 @@
 namespace agent_breakdown_blood_tui
 
-@derive(std.Json)
 pub struct ClaudeAssistantRec {
     pub msg_id: str
     pub day_num: i64
@@ -9,14 +8,12 @@ pub struct ClaudeAssistantRec {
     pub cost: f64
 }
 
-@derive(std.Json)
 pub struct ClaudeUserRec {
     pub u_key: str
     pub day_num: i64
 }
 
 /// Per-file parsed Claude session with dedup keys preserved so cross-file dedup matches JS 100%.
-@derive(std.Json)
 pub struct ClaudeParsedFile {
     pub valid: bool = false
     pub start_day_num: i64 = 0
@@ -25,30 +22,271 @@ pub struct ClaudeParsedFile {
     pub users: Vec<ClaudeUserRec> = []
 }
 
-priv fn is_claude_human_content(c: std.json.Cursor) -> bool {
-    let k = c.kind() catch { std.json.Bad { .. } => return false }
-    match k {
+priv fn bytes_is_blank_utf8(raw: [u8]) -> bool {
+    let has_non_ascii = false
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b >= 0x80u8 {
+            has_non_ascii = true
+            break
+        }
+        if !std.text.is_ascii_space(b) {
+            return false
+        }
+    }
+    if !has_non_ascii { return true }
+    let s = std.text.from_utf8_slice(raw) catch { std.Malformed => return true }
+    s.trim().is_empty()
+}
+
+/// Syntactically valid numbers outside f64 range (e.g. `1e999`) are missing metrics, not bad lines.
+priv fn read_claude_positive(mut p: std.json.Pull, mut str_scratch: std.bytes.Bytes) -> f64 fails { std.json.Bad } {
+    let n = match p.peek_kind()? {
+        .Number => p.read_f64() catch {
+            std.json.Bad { .. } => {
+                p.skip_value()?
+                0.0
+            }
+        }
         .Str => {
-            let s = c.as_str() catch { std.json.Bad { .. } => return false }
-            !s.trim().is_empty()
+            let raw = p.read_str_bytes(mut str_scratch)?
+            let s = std.text.from_utf8_slice(raw) catch { std.Malformed => return 0.0 }
+            std.num.parse_f64(s.trim()) catch { std.Malformed => 0.0 }
+        }
+        _ => {
+            p.skip_value()?
+            return 0.0
+        }
+    }
+    if std.f64.is_finite(n) && n > 0.0 { n } else { 0.0 }
+}
+
+priv fn read_claude_human_content(mut p: std.json.Pull, mut str_scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => {
+            let s = p.read_str_bytes(mut str_scratch)?
+            !bytes_is_blank_utf8(s)
         }
         .Array => {
-            let arr = c
-            while (arr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(part) {
-                let pk = part.kind() catch { std.json.Bad { .. } => .Null }
-                if !(pk is .Object) { continue }
-                let pc = part
-                while (pc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(pf) {
-                    if json_key_eq(pf.key_raw, "type") {
-                        if cursor_opt_str(pf.value) is .Some(t) && t == "text" {
-                            return true
+            p.enter_array()?
+            let found = false
+            while p.next_elem_kind()? is .Some(ek) {
+                if ek is .Object {
+                    p.enter_object()?
+                    while p.next_field_key()? is .Some(pk) {
+                        if json_key_eq(pk, "type") {
+                            if p.peek_kind()? is .Str {
+                                let t = p.read_str_bytes(mut str_scratch)?
+                                if bytes_eq_str(t, "text") { found = true }
+                            } else {
+                                p.skip_value()?
+                            }
+                        } else {
+                            p.skip_value()?
                         }
                     }
+                } else {
+                    p.skip_value()?
                 }
             }
+            found
+        }
+        _ => {
+            p.skip_value()?
             false
         }
-        _ => false
+    }
+}
+
+@inline
+priv fn claude_check_hit(line: [u8], i: u64, mut has_msg: bool, mut has_u: bool) -> bool {
+    let b0 = line[i]
+    let b1 = line[i + 1]
+    if b0 == '\\' && b1 == 'u' {
+        if i + 6 <= line.len && line[i + 2] == '0' && line[i + 3] == '0'
+            && line[i + 4] >= '6' && line[i + 4] <= '7' {
+            return true
+        }
+        return false
+    }
+    if b0 == '"' {
+        if b1 == 'm' && !has_msg {
+            if i + 9 <= line.len && std.bytes.eq(line[i..i + 9], "\"message\"") {
+                has_msg = true
+                if has_u { return true }
+            }
+        } else if b1 == 'u' && !has_u {
+            if (i + 7 <= line.len && std.bytes.eq(line[i..i + 7], "\"usage\""))
+                || (i + 6 <= line.len && std.bytes.eq(line[i..i + 6], "\"user\"")) {
+                has_u = true
+                if has_msg { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Fused 1-pass `std.simd.u8x32` prefilter: once `started_ms` is established, a line can only
+/// affect output if it has `"message"` AND (`"usage"` or `"user"`), or a `\u00[6-7]` escape.
+@overflow(wrap)
+priv fn may_affect_claude_after_start(line: [u8]) -> bool {
+    let n = line.len
+    if n < 6 { return false }
+    let lim = n - 5
+    let has_msg = false
+    let has_u = false
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_u = std.simd.u8x32.splat('u')
+    let v_q = std.simd.u8x32.splat('"')
+    let v_m = std.simd.u8x32.splat('m')
+
+    let i: u64 = 0
+    while i + 32 <= lim {
+        let v0 = std.simd.u8x32.load(line, i)
+        let v1 = std.simd.u8x32.load(line, i + 1)
+        let m = (
+            ((v0 == v_bs) & (v1 == v_u))
+            | ((v0 == v_q) & ((v1 == v_m) | (v1 == v_u)))
+        ).bitmask()
+        if m != 0u32 {
+            let rem = m
+            while rem != 0u32 {
+                let lane = rem.trailing_zeros().to_u64()
+                if claude_check_hit(line, i + lane, mut has_msg, mut has_u) { return true }
+                rem &= rem - 1u32
+            }
+        }
+        i += 32
+    }
+    while i < lim {
+        if claude_check_hit(line, i, mut has_msg, mut has_u) { return true }
+        i += 1
+    }
+    false
+}
+
+priv struct ClaudeLineScratch {
+    pub str_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    pub uuid_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    pub ts_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    pub model_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    pub msg_id_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+}
+
+priv fn copy_into_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    dst.clear()
+    dst.push_bytes(src)
+}
+
+priv fn read_claude_line_pull(
+    mut p: std.json.Pull,
+    tz: time.TimeZone,
+    mut ls: ClaudeLineScratch,
+    mut is_user_type: bool,
+    mut is_meta: bool,
+    mut has_uuid: bool,
+    mut has_ts: bool,
+    mut valid_ms: Option<i64>,
+    mut has_message: bool,
+    mut has_human_content: bool,
+    mut has_msg_model: bool,
+    mut has_msg_id: bool,
+    mut has_usage: bool,
+    mut in_tok: f64,
+    mut cw_tok: f64,
+    mut cr_tok: f64,
+    mut out_tok: f64,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if json_key_eq(key, "type") {
+            if p.peek_kind()? is .Str {
+                let t = p.read_str_bytes(mut ls.str_scratch)?
+                is_user_type = bytes_eq_str(t, "user")
+            } else {
+                p.skip_value()?
+                is_user_type = false
+            }
+        } else if json_key_eq(key, "isMeta") {
+            if p.peek_kind()? is .Bool {
+                is_meta = p.read_bool()?
+            } else {
+                p.skip_value()?
+                is_meta = false
+            }
+        } else if json_key_eq(key, "uuid") {
+            if p.peek_kind()? is .Str {
+                let u = p.read_str_bytes(mut ls.str_scratch)?
+                copy_into_bytes(mut ls.uuid_buf, u)
+                has_uuid = true
+            } else {
+                p.skip_value()?
+                has_uuid = false
+            }
+        } else if json_key_eq(key, "timestamp") {
+            if p.peek_kind()? is .Str {
+                let ts = p.read_str_bytes(mut ls.str_scratch)?
+                copy_into_bytes(mut ls.ts_buf, ts)
+                has_ts = true
+                valid_ms = parse_iso_bytes_to_ms_in_tz(ts, tz)
+            } else {
+                p.skip_value()?
+            }
+        } else if json_key_eq(key, "message") {
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                has_message = true
+                while p.next_field_key()? is .Some(mk) {
+                    if json_key_eq(mk, "content") {
+                        has_human_content = read_claude_human_content(mut p, mut ls.str_scratch)?
+                    } else if json_key_eq(mk, "model") {
+                        if p.peek_kind()? is .Str {
+                            let m = p.read_str_bytes(mut ls.str_scratch)?
+                            copy_into_bytes(mut ls.model_buf, m)
+                            has_msg_model = true
+                        } else {
+                            p.skip_value()?
+                            has_msg_model = false
+                        }
+                    } else if json_key_eq(mk, "id") {
+                        if p.peek_kind()? is .Str {
+                            let mid = p.read_str_bytes(mut ls.str_scratch)?
+                            copy_into_bytes(mut ls.msg_id_buf, mid)
+                            has_msg_id = true
+                        } else {
+                            p.skip_value()?
+                            has_msg_id = false
+                        }
+                    } else if json_key_eq(mk, "usage") {
+                        if p.peek_kind()? is .Object {
+                            p.enter_object()?
+                            has_usage = true
+                            while p.next_field_key()? is .Some(uk) {
+                                if json_key_eq(uk, "input_tokens") {
+                                    in_tok = read_claude_positive(mut p, mut ls.str_scratch)?
+                                } else if json_key_eq(uk, "cache_creation_input_tokens") {
+                                    cw_tok = read_claude_positive(mut p, mut ls.str_scratch)?
+                                } else if json_key_eq(uk, "cache_read_input_tokens") {
+                                    cr_tok = read_claude_positive(mut p, mut ls.str_scratch)?
+                                } else if json_key_eq(uk, "output_tokens") {
+                                    out_tok = read_claude_positive(mut p, mut ls.str_scratch)?
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
     }
 }
 
@@ -57,97 +295,68 @@ priv fn process_claude_line(
     stem: str,
     tz: time.TimeZone,
     pricing: PricingCatalog,
+    mut memo: PricingMemo,
+    mut ls: ClaudeLineScratch,
     mut started_ms: Option<i64>,
     mut first_model: Option<str>,
     mut assistant_by_id: Map<str, (Option<i64>, str, u64, f64)>,
     mut user_recs: Vec<(str, Option<i64>)>,
 ) {
-    let .Some(obj) = parse_strict_json_object(line) else { return }
+    if started_ms is .Some(_) && !may_affect_claude_after_start(line) { return }
 
-    let entry_type: Option<str> = .None
+    let p = std.json.Cursor.new(line).to_pull() catch { std.json.Bad { .. } => return }
+    let is_user_type = false
     let is_meta = false
-    let uuid: Option<str> = .None
-    let ts_str: Option<str> = .None
+    let has_uuid = false
+    let has_ts = false
     let valid_ms: Option<i64> = .None
     let has_message = false
     let has_human_content = false
-    let msg_model: Option<str> = .None
-    let msg_id_opt: Option<str> = .None
+    let has_msg_model = false
+    let has_msg_id = false
     let has_usage = false
     let in_tok: f64 = 0.0
     let cw_tok: f64 = 0.0
     let cr_tok: f64 = 0.0
     let out_tok: f64 = 0.0
 
-    let cur = obj
-    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
-        if json_key_eq(f.key_raw, "type") {
-            entry_type = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "isMeta") {
-            is_meta = f.value.as_bool() catch { std.json.Bad { .. } => false }
-        } else if json_key_eq(f.key_raw, "uuid") {
-            uuid = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "timestamp") {
-            if cursor_opt_str(f.value) is .Some(s) {
-                valid_ms = parse_iso_to_ms_in_tz(s, tz)
-                ts_str = .Some(s)
-            }
-        } else if json_key_eq(f.key_raw, "message") {
-            let mk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if mk is .Object {
-                has_message = true
-                let mc = f.value
-                while (mc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(mf) {
-                    if json_key_eq(mf.key_raw, "content") {
-                        has_human_content = is_claude_human_content(mf.value)
-                    } else if json_key_eq(mf.key_raw, "model") {
-                        msg_model = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "id") {
-                        msg_id_opt = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "usage") {
-                        let uk = mf.value.kind() catch { std.json.Bad { .. } => .Null }
-                        if uk is .Object {
-                            has_usage = true
-                            let uc = mf.value
-                            while (uc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(uf) {
-                                if json_key_eq(uf.key_raw, "input_tokens") {
-                                    in_tok = cursor_positive_num(uf.value)
-                                } else if json_key_eq(uf.key_raw, "cache_creation_input_tokens") {
-                                    cw_tok = cursor_positive_num(uf.value)
-                                } else if json_key_eq(uf.key_raw, "cache_read_input_tokens") {
-                                    cr_tok = cursor_positive_num(uf.value)
-                                } else if json_key_eq(uf.key_raw, "output_tokens") {
-                                    out_tok = cursor_positive_num(uf.value)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let ok = try {
+        read_claude_line_pull(
+            mut p, tz, mut ls,
+            mut is_user_type, mut is_meta, mut has_uuid, mut has_ts, mut valid_ms,
+            mut has_message, mut has_human_content, mut has_msg_model, mut has_msg_id,
+            mut has_usage, mut in_tok, mut cw_tok, mut cr_tok, mut out_tok,
+        )?
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
     }
+    if !ok { return }
 
     if valid_ms is .Some(ms) && started_ms is .None {
         started_ms = .Some(ms)
     }
 
     if !has_message { return }
-    let is_user_type = match entry_type { .Some(t) => t == "user", .None => false }
 
     if is_user_type && !is_meta && has_human_content {
-        let u_key = match uuid {
-            .Some(u) => u
-            .None => {
-                let ts_s = match ts_str { .Some(s) => s, .None => "" }
-                "${stem}:${ts_s}"
-            }
+        let u_key = if has_uuid {
+            std.text.from_utf8_slice(ls.uuid_buf.view_of()) catch { std.Malformed => "" }
+        } else {
+            let ts_s = if has_ts {
+                std.text.from_utf8_slice(ls.ts_buf.view_of()) catch { std.Malformed => "" }
+            } else { "" }
+            "${stem}:${ts_s}"
         }
         user_recs.push((u_key, valid_ms))
         return
     }
 
     if !has_usage { return }
-    let raw_model = match msg_model { .Some(s) => s.trim(), .None => "" }
+    let raw_model = if has_msg_model {
+        let s = std.text.from_utf8_slice(ls.model_buf.view_of()) catch { std.Malformed => "" }
+        s.trim()
+    } else { "" }
     if raw_model.is_empty() || raw_model == "<synthetic>" { return }
     let mk = match model_key_from_parts(.Some("anthropic"), .Some(raw_model)) {
         .Some(k) => k
@@ -161,10 +370,11 @@ priv fn process_claude_line(
     } else {
         0
     }
-    let cost = estimate_api_cost(pricing, mk, in_tok, cr_tok, cw_tok, out_tok, true)
-    let msg_id = match msg_id_opt {
-        .Some(id) => id
-        .None => "${stem}:${assistant_by_id.len()}"
+    let cost = estimate_api_cost_memo(pricing, mut memo, mk, in_tok, cr_tok, cw_tok, out_tok, true)
+    let msg_id = if has_msg_id {
+        std.text.from_utf8_slice(ls.msg_id_buf.view_of()) catch { std.Malformed => "${stem}:${assistant_by_id.len()}" }
+    } else {
+        "${stem}:${assistant_by_id.len()}"
     }
     assistant_by_id.insert(msg_id, (valid_ms, mk, tok_u, cost))
 }
@@ -212,22 +422,24 @@ priv fn finalize_claude_file(
     }
 }
 
-/// Stream-parse a single Claude Code JSONL/zstd file. Returns `(false, ...)` on I/O or zstd error
-/// so callers never cache transient read failures.
-pub fn parse_claude_single_file(
+/// Stream-parse a single Claude Code JSONL/zstd file using reusable `ScanScratch` and caller-scoped `PricingMemo`.
+pub fn parse_claude_single_file_with_memo(
     file_path: str,
     tz: time.TimeZone,
     pricing: PricingCatalog,
+    mut scratch: ScanScratch,
+    mut memo: PricingMemo,
 ) -> (bool, ClaudeParsedFile) needs { std.sys.Fs } {
     let stem = canonical_session_stem(file_path)
     let started_ms: Option<i64> = .None
     let first_model: Option<str> = .None
     let assistant_by_id: Map<str, (Option<i64>, str, u64, f64)> = Map.new()
     let user_recs: Vec<(str, Option<i64>)> = []
+    let ls = ClaudeLineScratch {}
 
-    let ok = for_each_line_file(file_path) { line =>
+    let ok = for_each_line_file_with(file_path, MAX_ZSTD_OUT_BYTES, mut scratch) { line =>
         process_claude_line(
-            line, stem, tz, pricing,
+            line, stem, tz, pricing, mut memo, mut ls,
             mut started_ms, mut first_model, mut assistant_by_id, mut user_recs,
         )
     }
@@ -245,11 +457,13 @@ pub fn parse_claude_bytes(
     let first_model: Option<str> = .None
     let assistant_by_id: Map<str, (Option<i64>, str, u64, f64)> = Map.new()
     let user_recs: Vec<(str, Option<i64>)> = []
+    let ls = ClaudeLineScratch {}
+    let memo = PricingMemo.new()
 
     let pos: u64 = 0
     while next_nonempty_line(data, mut pos) is .Some(span) {
         process_claude_line(
-            data[span.start..span.end], stem, tz, pricing,
+            data[span.start..span.end], stem, tz, pricing, mut memo, mut ls,
             mut started_ms, mut first_model, mut assistant_by_id, mut user_recs,
         )
     }
@@ -257,35 +471,32 @@ pub fn parse_claude_bytes(
 }
 
 /// Merge per-file parsed Claude records with cross-file dedup on `seen_assistant_ids` and `seen_user_keys`.
-pub fn merge_claude_parsed_files(files: [ClaudeParsedFile]) -> Vec<SessionData> {
+pub fn merge_claude_parsed_files(move files: Vec<ClaudeParsedFile>) -> Vec<SessionData> {
     let seen_assistant_ids: Set<str> = Set.new()
     let seen_user_keys: Set<str> = Set.new()
-    let sessions: Vec<SessionData> = []
+    let sessions: Vec<SessionData> = Vec.with_capacity(files.len())
 
-    for i in 0..files.len {
-        if !files[i].valid { continue }
+    for file in move files {
+        if !file.valid { continue }
         let models_used: Vec<str> = []
         let days: Vec<DayActivity> = []
-        let fb_model = files[i].fallback_model
 
-        for j in 0..files[i].assistants.len() {
-            let rec = files[i].assistants[j].clone()
+        for rec in move file.assistants {
             if !seen_assistant_ids.insert(rec.msg_id) { continue }
             session_add_model_used(mut models_used, rec.model_key)
             session_add_activity(mut days, rec.day_num, rec.model_key, 1, rec.tokens, rec.cost)
         }
 
-        for j in 0..files[i].users.len() {
-            let urec = files[i].users[j].clone()
+        for urec in move file.users {
             if !seen_user_keys.insert(urec.u_key) { continue }
-            session_add_model_used(mut models_used, fb_model)
-            session_add_activity(mut days, urec.day_num, fb_model, 1, 0, 0.0)
+            session_add_model_used(mut models_used, file.fallback_model)
+            session_add_activity(mut days, urec.day_num, file.fallback_model, 1, 0, 0.0)
         }
 
         if days.is_empty() { continue }
         sessions.push(SessionData {
             harness: "claude",
-            start_day_num: files[i].start_day_num,
+            start_day_num: file.start_day_num,
             models_used: move models_used,
             days: move days,
         })

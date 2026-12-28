@@ -1,111 +1,244 @@
 namespace agent_breakdown_blood_tui
 
-pub const CACHE_VERSION: u64 = 5
+// Pack is positional: bump this version for any change to the index or nested records.
+pub const CACHE_VERSION: u8 = 9
+priv const CACHE_MAGIC: str = "ABBT"
+priv const CACHE_MAX_BYTES: u64 = 134_217_728
 
-@derive(Eq, std.Json)
+@derive(Eq, bind.Pack)
 pub struct CachedFileKey {
     pub path: str
     pub mtime_ns: i64
     pub size: u64
 }
 
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct CachedSessionFile {
-    pub path: str
     pub mtime_ns: i64
     pub size: u64
     pub valid: bool
     pub session: SessionData
 }
 
-@derive(std.Json)
-pub struct CachedClaudeFile {
-    pub path: str
-    pub mtime_ns: i64
-    pub size: u64
-    pub parsed: ClaudeParsedFile
+/// Re-resolve the DB path on every hit: a live file can appear ahead of an archive,
+/// and a thread that had no rollout at all can acquire one.
+@derive(bind.Pack)
+pub struct CachedRollout {
+    pub source: str
+    pub file: Option<CachedFileKey>
+    pub split: Option<CodexTokenSplit>
 }
 
-@derive(std.Json)
-pub struct CachedRolloutSplit {
-    pub path: str
-    pub mtime_ns: i64
-    pub size: u64
-    pub split: CodexTokenSplit
+/// Kept together so the rollout worker can borrow the previous snapshot while
+/// the caller refreshes other harnesses.
+pub struct CodexSnapshot {
+    pub deps: Vec<CachedFileKey> = []
+    pub cutoff: Option<i64> = .None
+    pub rollouts: Vec<CachedRollout> = []
+    pub sessions: Vec<SessionData> = []
 }
 
-@derive(std.Json)
-pub struct CachedPromptList {
-    pub session_id: str
-    pub times: Vec<i64>
-}
-
-@derive(std.Json)
-pub struct DiskCachePayload {
-    pub version: u64 = CACHE_VERSION
-    pub tz_sig: str = ""
-    pub pricing_sig: str = ""
-    pub session_files: Vec<CachedSessionFile> = []
-    pub claude_files: Vec<CachedClaudeFile> = []
-    pub rollout_splits: Vec<CachedRolloutSplit> = []
-    pub codex_db_deps: Vec<CachedFileKey> = []
-    pub codex_threads: Vec<CodexThreadRec> = []
-    pub codex_hist_deps: Vec<CachedFileKey> = []
-    pub codex_prompts: Vec<CachedPromptList> = []
-    pub opencode_deps: Vec<CachedFileKey> = []
-    pub opencode_sessions: Vec<SessionData> = []
-    pub pi_deps: Vec<CachedFileKey> = []
-    pub pi_sessions: Vec<SessionData> = []
-    pub omp_deps: Vec<CachedFileKey> = []
-    pub omp_sessions: Vec<SessionData> = []
+@derive(bind.Pack)
+pub struct SessionSnapshot {
+    pub deps: Vec<CachedFileKey> = []
+    pub sessions: Vec<SessionData> = []
 }
 
 pub struct CacheIndex {
     pub tz_sig: str
     pub pricing_sig: str
-    pub session_files: Map<str, CachedSessionFile>
-    pub claude_files: Map<str, CachedClaudeFile>
-    pub rollout_splits: Map<str, CachedRolloutSplit>
-    pub codex_db_deps: Vec<CachedFileKey>
-    pub codex_threads: Vec<CodexThreadRec>
-    pub codex_hist_deps: Vec<CachedFileKey>
-    pub codex_prompts: Vec<CachedPromptList>
-    pub opencode_deps: Vec<CachedFileKey>
-    pub opencode_sessions: Vec<SessionData>
-    pub pi_deps: Vec<CachedFileKey>
-    pub pi_sessions: Vec<SessionData>
-    pub omp_deps: Vec<CachedFileKey>
-    pub omp_sessions: Vec<SessionData>
+    pub session_files: Map<str, CachedSessionFile> = Map.new()
+    pub claude: SessionSnapshot = SessionSnapshot {}
+    pub codex: CodexSnapshot = CodexSnapshot {}
+    pub opencode_cutoff: Option<i64> = .None
+    pub opencode: SessionSnapshot = SessionSnapshot {}
+    pub pi: SessionSnapshot = SessionSnapshot {}
+    pub omp: SessionSnapshot = SessionSnapshot {}
     pub dirty: bool = false
 }
 
 pub fn empty_cache_index(tz_sig: str, pricing_sig: str) -> CacheIndex {
-    CacheIndex {
-        tz_sig: tz_sig.clone(),
-        pricing_sig: pricing_sig.clone(),
-        session_files: Map.new(),
-        claude_files: Map.new(),
-        rollout_splits: Map.new(),
-        codex_db_deps: [],
-        codex_threads: [],
-        codex_hist_deps: [],
-        codex_prompts: [],
-        opencode_deps: [],
-        opencode_sessions: [],
-        pi_deps: [],
-        pi_sessions: [],
-        omp_deps: [],
-        omp_sessions: [],
-        dirty: false,
-    }
+    CacheIndex { tz_sig: tz_sig.clone(), pricing_sig: pricing_sig.clone() }
 }
 
-pub fn cache_file_path(home: str) -> str needs { std.sys.Env } {
+pub fn cache_dir_path(home: str) -> str needs { std.sys.Env } {
     let base = match std.sys.Env.var("XDG_CACHE_HOME") {
         .Some(v) if !v.is_empty() => v
         _ => std.path.join(home, ".cache")
     }
-    "${base}/agent-breakdown-blood-tui/cache-v1.json"
+    "${base}/agent-breakdown-blood-tui"
+}
+
+pub fn cache_file_path(home: str) -> str needs { std.sys.Env } {
+    "${cache_dir_path(home)}/cache-v1.bin"
+}
+
+pub fn pricing_cache_path(home: str) -> str needs { std.sys.Env } {
+    "${cache_dir_path(home)}/pricing-v1.bin"
+}
+
+pub fn dir_cache_path(home: str, harness: str) -> str needs { std.sys.Env } {
+    "${cache_dir_path(home)}/${harness}-dirs-v1.bin"
+}
+
+pub fn activity_cache_path(home: str) -> str needs { std.sys.Env } {
+    "${cache_dir_path(home)}/activity-v1.bin"
+}
+
+priv const ACTIVITY_MAGIC: str = "ABAC"
+priv const ACTIVITY_VERSION: u8 = 5
+priv const ACTIVITY_MAX_BYTES: u64 = 67_108_864
+priv const KEYS_HASH_SEED2: u64 = 0x9e3779b97f4a7c15u64
+priv const ROLLOUT_DIR_ENTRY_BYTES: u64 = 50u64
+priv const ROLLOUT_ITEM_BYTES: u64 = 25u64
+
+pub const ROLLOUT_NONE: u8 = 0u8
+pub const ROLLOUT_LIVE: u8 = 1u8
+pub const ROLLOUT_LIVE_ZST: u8 = 2u8
+pub const ROLLOUT_TRACES_ZST: u8 = 3u8
+
+@derive(Eq, Copy, bind.Pack)
+pub struct KeysDigest {
+    pub count: u64 = 0
+    pub h1: u64 = 0
+    pub h2: u64 = 0
+}
+
+/// 128-bit length-framed digest over an ordered `[CachedFileKey]` list (`count`, `path.len`,
+/// `path`, `mtime_ns`, `size`). Avoids unpacking thousands of heap path strings on warm hits
+/// while preserving exact order, path, mtime, and size validation after real per-leaf `stat()`.
+pub fn file_keys_digest(keys: [CachedFileKey]) -> KeysDigest {
+    let total_bytes: u64 = 8
+    for i in 0..keys.len {
+        total_bytes += 24 + keys[i].path.len()
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    buf.push_u64_le(keys.len)
+    for i in 0..keys.len {
+        let k = keys[i]
+        buf.push_u64_le(k.path.len())
+        buf.push_str(k.path)
+        buf.push_u64_le(k.mtime_ns.to_u64())
+        buf.push_u64_le(k.size)
+    }
+    let v = buf.view_of()
+    KeysDigest {
+        count: keys.len,
+        h1: std.hash.wyhash(v, 0),
+        h2: std.hash.wyhash(v, KEYS_HASH_SEED2),
+    }
+}
+
+@derive(bind.Pack)
+pub struct ActivityRolloutDep {
+    pub source: str
+    pub kind: u8
+    pub mtime_ns: i64
+    pub size: u64
+}
+
+@derive(Eq, Copy, bind.Pack)
+pub struct ActivityDepsDigest {
+    pub pi: KeysDigest = KeysDigest {}
+    pub omp: KeysDigest = KeysDigest {}
+    pub claude: KeysDigest = KeysDigest {}
+    pub agy: KeysDigest = KeysDigest {}
+    pub codex: KeysDigest = KeysDigest {}
+    pub opencode: KeysDigest = KeysDigest {}
+}
+
+pub struct PreparedActivitySnapshot {
+    pub pricing_sig: str
+    pub deps: ActivityDepsDigest
+    pub range: RangeData
+}
+
+priv fn stat_matches_expected_key(
+    path: str,
+    expected: Option<CachedFileKey>,
+) -> (bool, bool, bool) needs { std.sys.Fs } {
+    let (ok, st_opt) = stat_regular_file_str(path)
+    if !ok { return (false, false, false) }
+    let .Some(st) = st_opt else { return (true, false, false) }
+    let eq = match expected {
+        .Some(exp) => exp.path == path && exp.mtime_ns == st.modified.ns && exp.size == st.len
+        .None => false
+    }
+    (true, true, eq)
+}
+
+/// Zero-clone Codex rollout resolution check preserving exact live -> live.zst -> traces.zst
+/// precedence.
+pub fn rollout_file_matches(
+    home: str,
+    source: str,
+    expected: Option<CachedFileKey>,
+) -> bool needs { std.sys.Fs } {
+    let (ok1, found1, eq1) = stat_matches_expected_key(source, expected)
+    if !ok1 { return false }
+    if found1 { return eq1 }
+    let (ok2, found2, eq2) = stat_matches_expected_key("${source}.zst", expected)
+    if !ok2 { return false }
+    if found2 { return eq2 }
+    let base = path_basename(source)
+    let (ok3, found3, eq3) = stat_matches_expected_key("${home}/traces/codex/sessions/${base}.zst", expected)
+    if !ok3 { return false }
+    if found3 { return eq3 }
+    expected is .None
+}
+
+/// Symlink-consistent regular-file stat using a reusable `Bytes`/`OsPath` buffer:
+/// - Regular files take 1 `lstat` (`Fs.stat_os`).
+/// - Symlinks follow once via `Fs.stat_follow_os` and succeed ONLY if the target is a `.File`
+///   so editing a symlink target invalidates cached mtime/size accurately.
+/// - Non-regular entries (dirs/FIFOs) and `NotFound`/`NotDir` return `(true, .None)`.
+/// - Transient/permission I/O errors return `(false, .None)`.
+pub fn stat_regular_file_os(mut buf: std.bytes.Bytes) -> (bool, Option<std.sys.Stat>) needs { std.sys.Fs } {
+    let p = std.path.OsPath.from_owned_bytes(std.mem.replace(mut buf, std.bytes.Bytes.new()))
+    let res = try std.sys.Fs.stat_os(p)
+    match res {
+        .Ok(st) => {
+            if st.kind is .File {
+                buf = std.path.OsPath.into_bytes(move p)
+                return (true, .Some(st))
+            }
+            if st.kind is .Symlink {
+                let fres = try std.sys.Fs.stat_follow_os(p)
+                buf = std.path.OsPath.into_bytes(move p)
+                return match fres {
+                    .Ok(st2) => if st2.kind is .File { (true, .Some(st2)) } else { (true, .None) }
+                    .Err(e) => if e.kind is .NotFound || e.kind is .NotDir { (true, .None) } else { (false, .None) }
+                }
+            }
+            buf = std.path.OsPath.into_bytes(move p)
+            (true, .None)
+        }
+        .Err(e) => {
+            buf = std.path.OsPath.into_bytes(move p)
+            if e.kind is .NotFound || e.kind is .NotDir { (true, .None) } else { (false, .None) }
+        }
+    }
+}
+
+pub fn stat_regular_file_str(path: str) -> (bool, Option<std.sys.Stat>) needs { std.sys.Fs } {
+    let (ok, st_opt) = stat_checked(path)
+    if !ok { return (false, .None) }
+    let .Some(st) = st_opt else { return (true, .None) }
+    if st.kind is .File { return (true, .Some(st)) }
+    if st.kind is .Symlink {
+        let p = std.path.OsPath.from_str(path)
+        return match (try std.sys.Fs.stat_follow_os(p)) {
+            .Ok(st2) => if st2.kind is .File { (true, .Some(st2)) } else { (true, .None) }
+            .Err(e) => if e.kind is .NotFound || e.kind is .NotDir { (true, .None) } else { (false, .None) }
+        }
+    }
+    (true, .None)
+}
+
+pub fn stat_file_key(path: str) -> (bool, Option<CachedFileKey>) needs { std.sys.Fs } {
+    let (ok, st_opt) = stat_regular_file_str(path)
+    let .Some(st) = st_opt else { return (ok, .None) }
+    (true, .Some(CachedFileKey { path: path.clone(), mtime_ns: st.modified.ns, size: st.len }))
 }
 
 /// Stat every path in `paths`, returning `(all_ok, keys)`.
@@ -115,18 +248,9 @@ pub fn stat_file_keys(paths: [str]) -> (bool, Vec<CachedFileKey>) needs { std.sy
     let out: Vec<CachedFileKey> = []
     let all_ok = true
     for i in 0..paths.len {
-        let p = paths[i]
-        let (ok, st_opt) = stat_checked(p)
-        if !ok {
-            all_ok = false
-            continue
-        }
-        let .Some(st) = st_opt else { continue }
-        out.push(CachedFileKey {
-            path: p.clone(),
-            mtime_ns: st.modified.ns,
-            size: st.len,
-        })
+        let (ok, key) = stat_file_key(paths[i])
+        if !ok { all_ok = false }
+        if move key is .Some(k) { out.push(k) }
     }
     (all_ok, move out)
 }
@@ -139,107 +263,698 @@ pub fn file_keys_match(a: [CachedFileKey], b: [CachedFileKey]) -> bool {
     true
 }
 
-priv fn validate_cache_schema_fields(bytes: [u8]) -> bool {
-    let .Some(obj) = parse_strict_json_object(bytes) else { return false }
-    let mask: u32 = 0
-    let cur = obj
-    while (cur.next_field() catch { std.json.Bad { .. } => return false }) is .Some(f) {
-        if json_key_eq(f.key_raw, "version") { mask |= 1u32 << 0 }
-        else if json_key_eq(f.key_raw, "tz_sig") { mask |= 1u32 << 1 }
-        else if json_key_eq(f.key_raw, "pricing_sig") { mask |= 1u32 << 2 }
-        else if json_key_eq(f.key_raw, "session_files") { mask |= 1u32 << 3 }
-        else if json_key_eq(f.key_raw, "claude_files") { mask |= 1u32 << 4 }
-        else if json_key_eq(f.key_raw, "rollout_splits") { mask |= 1u32 << 5 }
-        else if json_key_eq(f.key_raw, "codex_db_deps") { mask |= 1u32 << 6 }
-        else if json_key_eq(f.key_raw, "codex_threads") { mask |= 1u32 << 7 }
-        else if json_key_eq(f.key_raw, "codex_hist_deps") { mask |= 1u32 << 8 }
-        else if json_key_eq(f.key_raw, "codex_prompts") { mask |= 1u32 << 9 }
-        else if json_key_eq(f.key_raw, "opencode_deps") { mask |= 1u32 << 10 }
-        else if json_key_eq(f.key_raw, "opencode_sessions") { mask |= 1u32 << 11 }
-        else if json_key_eq(f.key_raw, "pi_deps") { mask |= 1u32 << 12 }
-        else if json_key_eq(f.key_raw, "pi_sessions") { mask |= 1u32 << 13 }
-        else if json_key_eq(f.key_raw, "omp_deps") { mask |= 1u32 << 14 }
-        else if json_key_eq(f.key_raw, "omp_sessions") { mask |= 1u32 << 15 }
+/// Backfill each length in the final buffer. Readers can then lend disjoint
+/// slices to the worker pool without copying or walking any nested records.
+priv fn pack_section<T: bind.Pack>(value: T, mut out: buf<u8>) {
+    let at = out.len()
+    bind.put_le(mut out, 0, 8)
+    bind.Pack.pack(value, mut out)
+    let size = out.len() - at - 8
+    std.bytes.store_u64_le(mut out, at, size)
+}
+
+priv fn next_section(body: [u8], mut r: bind.Reader) -> [u8] from { body } fails { std.Malformed } {
+    let size = bind.get_le(body, mut r, 8)?
+    let start = r.at
+    if size > body.len - start { fail std.Malformed { at: start } }
+    r.at += size
+    body[start..r.at]
+}
+
+priv fn unpack_section<T: bind.Pack>(bytes: [u8]) -> T from {} fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(bytes, CACHE_MAX_BYTES)?
+    let value: T = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    value
+}
+
+priv fn decode_cache_with_tz(
+    bytes: [u8],
+    tz_sig: str,
+    check_pricing: bool,
+    want_pricing_sig: str,
+) -> Option<CacheIndex> needs { std.tasks.Tasks } fails { std.Malformed, bind.TooLarge } {
+    // Check the entire frame before decoding: bit flips in packed numbers can be valid data.
+    if bytes.len < 8 { fail std.Malformed { at: bytes.len } }
+    let body = bytes[..bytes.len - 8]
+    let r = bind.reader_with_limit(body, CACHE_MAX_BYTES)?
+    bind.expect_header(body, mut r, CACHE_MAGIC, CACHE_VERSION)?
+    if std.hash.wyhash(body, 0) != std.bytes.load_u64_le(bytes, body.len) {
+        fail std.Malformed { at: body.len }
     }
-    mask == 0xFFFFu32
+    let tz: str = bind.Pack.unpack(body, mut r)?
+    let pricing: str = bind.Pack.unpack(body, mut r)?
+    if tz != tz_sig { return .None }
+    if check_pricing && pricing != want_pricing_sig { return .None }
+
+    let deps: Vec<CachedFileKey> = bind.Pack.unpack(body, mut r)?
+    let cutoff: Option<i64> = bind.Pack.unpack(body, mut r)?
+    let opencode_cutoff: Option<i64> = bind.Pack.unpack(body, mut r)?
+    let rollout_bytes = next_section(body, mut r)?
+    let codex_bytes = next_section(body, mut r)?
+    let pi_bytes = next_section(body, mut r)?
+    let omp_bytes = next_section(body, mut r)?
+    let claude_bytes = next_section(body, mut r)?
+    let agy_bytes = next_section(body, mut r)?
+    let oc_bytes = next_section(body, mut r)?
+    bind.finished(body, r)?
+
+    // A malformed section fails the entire frame, never a partial snapshot.
+    let (rollouts, sessions, pi, omp, claude, session_files, opencode) = all {
+        unpack_section<Vec<CachedRollout>>(rollout_bytes)?,
+        unpack_section<Vec<SessionData>>(codex_bytes)?,
+        unpack_section<SessionSnapshot>(pi_bytes)?,
+        unpack_section<SessionSnapshot>(omp_bytes)?,
+        unpack_section<SessionSnapshot>(claude_bytes)?,
+        unpack_section<Map<str, CachedSessionFile>>(agy_bytes)?,
+        unpack_section<SessionSnapshot>(oc_bytes)?,
+    }
+    .Some(CacheIndex {
+        tz_sig: move tz,
+        pricing_sig: move pricing,
+        codex: CodexSnapshot { deps, cutoff, rollouts, sessions },
+        opencode_cutoff,
+        pi, omp, claude, session_files, opencode,
+    })
+}
+
+/// Load and decode the cache checking only `tz_sig`, so cache decoding can overlap with
+/// parallel pricing content-hashing before `pricing_sig` is known. Callers MUST still
+/// verify `cache.pricing_sig == pricing_sig` before reusing any snapshot!
+pub fn load_cache_index_for_tz(
+    cache_path: str,
+    tz_sig: str,
+) -> Option<CacheIndex> needs { std.sys.Fs, std.tasks.Tasks } {
+    let raw = std.sys.Fs.read_regular_bounded(cache_path, CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    decode_cache_with_tz(raw.view_of(), tz_sig, false, "") catch {
+        std.Malformed { .. } => .None
+        bind.TooLarge { .. } => .None
+    }
 }
 
 pub fn load_cache_index(
     cache_path: str,
     tz_sig: str,
     pricing_sig: str,
-) -> CacheIndex needs { std.sys.Fs } {
-    let empty = empty_cache_index(tz_sig, pricing_sig)
-    if !fs_exists(cache_path) { return empty }
-    let raw = std.sys.Fs.read_regular_bounded(cache_path, 134_217_728) catch { std.sys.IoError { .. } => return empty }
-    if !validate_cache_schema_fields(raw.view_of()) { return empty }
-    let payload = std.json.decode_bytes<DiskCachePayload>(raw.view_of()) catch {
-        std.json.Bad { .. } => return empty
+) -> CacheIndex needs { std.sys.Fs, std.tasks.Tasks } {
+    let raw = std.sys.Fs.read_regular_bounded(cache_path, CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return empty_cache_index(tz_sig, pricing_sig)
     }
-    if payload.version != CACHE_VERSION || payload.tz_sig != tz_sig || payload.pricing_sig != pricing_sig {
-        return empty
+    let decoded = decode_cache_with_tz(raw.view_of(), tz_sig, true, pricing_sig) catch {
+        std.Malformed { .. } => .None
+        bind.TooLarge { .. } => .None
     }
-
-    let sf: Map<str, CachedSessionFile> = Map.with_capacity(payload.session_files.len())
-    for i in 0..payload.session_files.len() {
-        let item = payload.session_files[i].clone()
-        sf.insert(item.path.clone(), item)
-    }
-    let cf: Map<str, CachedClaudeFile> = Map.with_capacity(payload.claude_files.len())
-    for i in 0..payload.claude_files.len() {
-        let item = payload.claude_files[i].clone()
-        cf.insert(item.path.clone(), item)
-    }
-    let rs: Map<str, CachedRolloutSplit> = Map.with_capacity(payload.rollout_splits.len())
-    for i in 0..payload.rollout_splits.len() {
-        let item = payload.rollout_splits[i].clone()
-        rs.insert(item.path.clone(), item)
-    }
-
-    CacheIndex {
-        tz_sig: tz_sig.clone(),
-        pricing_sig: pricing_sig.clone(),
-        session_files: move sf,
-        claude_files: move cf,
-        rollout_splits: move rs,
-        codex_db_deps: payload.codex_db_deps,
-        codex_threads: payload.codex_threads,
-        codex_hist_deps: payload.codex_hist_deps,
-        codex_prompts: payload.codex_prompts,
-        opencode_deps: payload.opencode_deps,
-        opencode_sessions: payload.opencode_sessions,
-        pi_deps: payload.pi_deps,
-        pi_sessions: payload.pi_sessions,
-        omp_deps: payload.omp_deps,
-        omp_sessions: payload.omp_sessions,
-        dirty: false,
+    match move decoded {
+        .Some(idx) => move idx
+        .None => empty_cache_index(tz_sig, pricing_sig)
     }
 }
 
 pub fn save_cache_index(cache_path: str, idx: CacheIndex) needs { std.sys.Fs } {
     if !idx.dirty { return }
-    let payload = DiskCachePayload {
-        version: CACHE_VERSION,
-        tz_sig: idx.tz_sig.clone(),
-        pricing_sig: idx.pricing_sig.clone(),
-        session_files: idx.session_files.values(),
-        claude_files: idx.claude_files.values(),
-        rollout_splits: idx.rollout_splits.values(),
-        codex_db_deps: idx.codex_db_deps.clone(),
-        codex_threads: idx.codex_threads.clone(),
-        codex_hist_deps: idx.codex_hist_deps.clone(),
-        codex_prompts: idx.codex_prompts.clone(),
-        opencode_deps: idx.opencode_deps.clone(),
-        opencode_sessions: idx.opencode_sessions.clone(),
-        pi_deps: idx.pi_deps.clone(),
-        pi_sessions: idx.pi_sessions.clone(),
-        omp_deps: idx.omp_deps.clone(),
-        omp_sessions: idx.omp_sessions.clone(),
-    }
-    let encoded = std.json.encode(payload)
+    let encoded = std.buf.new<u8>()
+    encoded.push_str(CACHE_MAGIC)
+    encoded.push(CACHE_VERSION)
+    bind.Pack.pack(idx.tz_sig, mut encoded)
+    bind.Pack.pack(idx.pricing_sig, mut encoded)
+    bind.Pack.pack(idx.codex.deps, mut encoded)
+    bind.Pack.pack(idx.codex.cutoff, mut encoded)
+    bind.Pack.pack(idx.opencode_cutoff, mut encoded)
+    pack_section(idx.codex.rollouts, mut encoded)
+    pack_section(idx.codex.sessions, mut encoded)
+    pack_section(idx.pi, mut encoded)
+    pack_section(idx.omp, mut encoded)
+    pack_section(idx.claude, mut encoded)
+    pack_section(idx.session_files, mut encoded)
+    pack_section(idx.opencode, mut encoded)
+    let checksum = std.hash.wyhash(encoded.view_of(), 0)
+    bind.put_le(mut encoded, checksum, 8)
     let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { std.NotFound => .None }
     if parent_opt is .Some(dir) {
         let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
     }
-    let _ = std.sys.Fs.write_atomic(cache_path, encoded) catch { std.sys.IoError { .. } => {} }
+    let _ = std.sys.Fs.write_atomic(cache_path, encoded.view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn split_source_dir_name(source: str) -> (str, str) {
+    let n = source.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if source.byte(i) == '/' {
+            let dir = if i == 0 { "/" } else { source[0..i].clone() }
+            return (dir, source[i + 1..n].clone())
+        }
+    }
+    ("", source.clone())
+}
+
+priv fn stamp_parent_dir_for_rollout(
+    dir: str,
+    run_start_ns_opt: Option<i64>,
+) -> (bool, DirStamp) needs { std.sys.Fs } {
+    let .Some(run_start_ns) = run_start_ns_opt else { return (false, dir_stamp_missing()) }
+    if dir.is_empty() { return (false, dir_stamp_missing()) }
+    let before = stat_dir_stamp(dir, false)
+    let .Some(b) = before else { return (false, dir_stamp_missing()) }
+    if !dir_stamp_is_fresh(b, run_start_ns) { return (false, dir_stamp_missing()) }
+    if b.present {
+        // Require zero symlinks / unknown entry kinds inside the dir while bracketed by
+        // `before == after` lstat, so no pre-existing dangling symlink can resolve later
+        // without changing this directory's stamp.
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => return (false, dir_stamp_missing())
+        }
+        for entry in move entries {
+            match entry.kind {
+                .Symlink | .Other => return (false, dir_stamp_missing())
+                .File | .Dir => {}
+            }
+        }
+    }
+    let after = stat_dir_stamp(dir, false)
+    match after {
+        .Some(a) if b == a => (true, b)
+        _ => (false, dir_stamp_missing())
+    }
+}
+
+/// Pack Codex rollouts into v4 layout: unique `parent_dirs` (with per-dir freshness-checked
+/// `DirStamp`s anchored strictly before `run_start_ns`) + `dir_idx: u16` + basenames only.
+/// When `run_start_ns_opt` is `.None`, all dirs are marked unfresh so verify conservatively
+/// runs the full 3-path probe. Returns `false` if bounds (`<= 65535` dirs or non-empty
+/// `<= 65535`-byte basenames) are exceeded.
+priv fn pack_rollouts_v4(
+    rollouts: [ActivityRolloutDep],
+    run_start_ns_opt: Option<i64>,
+    home_opt: Option<str>,
+    mut out: buf<u8>,
+) -> bool needs { std.sys.Fs } {
+    let dir_paths: Vec<str> = []
+    let dir_map: Map<str, u16> = Map.with_capacity(64)
+    let dir_indices: Vec<u16> = Vec.with_capacity(rollouts.len)
+    let names: Vec<str> = Vec.with_capacity(rollouts.len)
+
+    for i in 0..rollouts.len {
+        let (dir, name) = split_source_dir_name(rollouts[i].source)
+        if name.is_empty() || name.len() > 65_535u64 { return false }
+        let didx: u16 = match (try dir_map.index_of_str(dir)) {
+            .Ok(pos) => dir_map.values_view()[pos]
+            .Err(_) => {
+                if dir_paths.len() >= 65_535u64 { return false }
+                let id = dir_paths.len().to_u16()
+                dir_paths.push(dir.clone())
+                dir_map.insert(dir, id)
+                id
+            }
+        }
+        dir_indices.push(didx)
+        names.push(name)
+    }
+
+    let (traces_has_stamp, traces_stamp) = match home_opt {
+        .Some(home) => stamp_parent_dir_for_rollout("${home}/traces/codex/sessions", run_start_ns_opt)
+        .None => (false, dir_stamp_missing())
+    }
+
+    let at = out.len()
+    bind.put_le(mut out, 0, 8)
+    bind.put_le(mut out, dir_paths.len(), 4)
+    let dir_off: u64 = 0
+    for i in 0..dir_paths.len() {
+        let d = dir_paths[i]
+        let (has_st, st) = stamp_parent_dir_for_rollout(d, run_start_ns_opt)
+        out.push(if has_st { 1u8 } else { 0u8 })
+        pack_dir_stamp_raw(st, mut out)
+        bind.put_le(mut out, dir_off, 4)
+        bind.put_le(mut out, d.len(), 4)
+        dir_off += d.len()
+    }
+    bind.put_le(mut out, dir_off, 4)
+    for i in 0..dir_paths.len() {
+        out.push_str(dir_paths[i])
+    }
+    out.push(if traces_has_stamp { 1u8 } else { 0u8 })
+    pack_dir_stamp_raw(traces_stamp, mut out)
+
+    bind.put_le(mut out, rollouts.len, 4)
+    let name_off: u64 = 0
+    for i in 0..rollouts.len {
+        let r = rollouts[i]
+        let nm = names[i]
+        bind.put_le(mut out, dir_indices[i].to_u64(), 2)
+        out.push(r.kind)
+        bind.put_le(mut out, r.mtime_ns.to_u64(), 8)
+        bind.put_le(mut out, r.size, 8)
+        bind.put_le(mut out, name_off, 4)
+        bind.put_le(mut out, nm.len(), 2)
+        name_off += nm.len()
+    }
+    for i in 0..names.len() {
+        out.push_str(names[i])
+    }
+    let size = out.len() - at - 8
+    std.bytes.store_u64_le(mut out, at, size)
+    true
+}
+
+priv fn pack_activity_section_compact(activity: ActivityIndex, mut out: buf<u8>) -> bool {
+    let at = out.len()
+    bind.put_le(mut out, 0, 8)
+    if !pack_activity_index_compact(activity, mut out) { return false }
+    let size = out.len() - at - 8
+    std.bytes.store_u64_le(mut out, at, size)
+    true
+}
+
+/// Reusable-buffer symlink-consistent regular-file match check (`stat_regular_file_os`).
+priv fn stat_buf_matches_kind(
+    mut buf: std.bytes.Bytes,
+    want: bool,
+    mtime_ns: i64,
+    size: u64,
+) -> (bool, bool, bool) needs { std.sys.Fs } {
+    let (ok, st_opt) = stat_regular_file_os(mut buf)
+    if !ok { return (false, false, false) }
+    let .Some(st) = st_opt else { return (true, false, false) }
+    (true, true, want && st.modified.ns == mtime_ns && st.len == size)
+}
+
+priv fn verify_packed_rollout_v4_at(
+    bytes: [u8],
+    dirs_table_start: u64,
+    dirs_arena_start: u64,
+    items_start: u64,
+    names_arena_start: u64,
+    idx: u64,
+    dir_ok: [bool],
+    traces_ok: bool,
+    traces_prefix: str,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let eoff = items_start + idx * ROLLOUT_ITEM_BYTES
+    let dir_idx = std.bytes.load_u16_le(bytes, eoff).to_u64()
+    let kind = bytes[eoff + 2]
+    let mtime_ns = std.bytes.load_u64_le(bytes, eoff + 3).to_i64()
+    let size = std.bytes.load_u64_le(bytes, eoff + 11)
+    let name_off = std.bytes.load_u32_le(bytes, eoff + 19).to_u64()
+    let name_len = std.bytes.load_u16_le(bytes, eoff + 23).to_u64()
+
+    let doff = dirs_table_start + dir_idx * ROLLOUT_DIR_ENTRY_BYTES
+    let d_off = std.bytes.load_u32_le(bytes, doff + 42).to_u64()
+    let d_len = std.bytes.load_u32_le(bytes, doff + 46).to_u64()
+    let dir_slice = bytes[dirs_arena_start + d_off..dirs_arena_start + d_off + d_len]
+    let name_slice = bytes[names_arena_start + name_off..names_arena_start + name_off + name_len]
+
+    // Per-dir fast path: when parent dir membership is proven unchanged, skip shadowed ENOENTs
+    // and perform 1 real per-leaf `stat_regular_file_os` directly on the recorded target file!
+    if kind == ROLLOUT_LIVE {
+        buf.clear()
+        push_joined_dir_leaf(mut buf, dir_slice, name_slice)
+        let (ok, found, eq) = stat_buf_matches_kind(mut buf, true, mtime_ns, size)
+        return ok && found && eq
+    }
+    if dir_ok[dir_idx] {
+        if kind == ROLLOUT_LIVE_ZST {
+            buf.clear()
+            push_joined_dir_leaf(mut buf, dir_slice, name_slice)
+            buf.push_str(".zst")
+            let (ok, found, eq) = stat_buf_matches_kind(mut buf, true, mtime_ns, size)
+            return ok && found && eq
+        }
+        if kind == ROLLOUT_TRACES_ZST {
+            buf.clear()
+            buf.push_str(traces_prefix)
+            buf.push_bytes(name_slice)
+            buf.push_str(".zst")
+            let (ok, found, eq) = stat_buf_matches_kind(mut buf, true, mtime_ns, size)
+            return ok && found && eq
+        }
+        if kind == ROLLOUT_NONE && traces_ok {
+            return true
+        }
+    }
+
+    // Per-dir fallback (unfresh/changed/missing-stamp dir or MemFs): full 3-path priority probe!
+    buf.clear()
+    push_joined_dir_leaf(mut buf, dir_slice, name_slice)
+    let (ok1, found1, eq1) = stat_buf_matches_kind(mut buf, false, mtime_ns, size)
+    if !ok1 { return false }
+    if found1 { return eq1 }
+
+    buf.push_str(".zst")
+    let (ok2, found2, eq2) = stat_buf_matches_kind(mut buf, kind == ROLLOUT_LIVE_ZST, mtime_ns, size)
+    if !ok2 { return false }
+    if found2 { return eq2 }
+
+    buf.clear()
+    buf.push_str(traces_prefix)
+    buf.push_bytes(name_slice)
+    buf.push_str(".zst")
+    let (ok3, found3, eq3) = stat_buf_matches_kind(mut buf, kind == ROLLOUT_TRACES_ZST, mtime_ns, size)
+    if !ok3 { return false }
+    if found3 { return eq3 }
+
+    kind == ROLLOUT_NONE
+}
+
+priv fn verify_rollout_dir_range(
+    bytes: [u8],
+    dirs_table_start: u64,
+    dirs_arena_start: u64,
+    start: u64,
+    end: u64,
+    mut buf: std.bytes.Bytes,
+    mut out: Vec<(u64, bool)>,
+) needs { std.sys.Fs } {
+    for d in start..end {
+        let doff = dirs_table_start + d * ROLLOUT_DIR_ENTRY_BYTES
+        if bytes[doff] == 0u8 { continue }
+        let .Some(want_st) = unpack_dir_stamp_raw(bytes, doff + 1) else { continue }
+        let d_off = std.bytes.load_u32_le(bytes, doff + 42).to_u64()
+        let d_len = std.bytes.load_u32_le(bytes, doff + 46).to_u64()
+        if d_len == 0 { continue }
+        buf.clear()
+        buf.push_bytes(bytes[dirs_arena_start + d_off..dirs_arena_start + d_off + d_len])
+        if stat_dir_stamp_os(mut buf, false) is .Some(cur) && cur == want_st {
+            out.push((d, true))
+        }
+    }
+}
+
+priv fn verify_packed_rollout_range(
+    bytes: [u8],
+    dirs_table_start: u64,
+    dirs_arena_start: u64,
+    items_start: u64,
+    names_arena_start: u64,
+    start: u64,
+    end: u64,
+    dir_ok: [bool],
+    traces_ok: bool,
+    traces_prefix: str,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    for idx in start..end {
+        if !verify_packed_rollout_v4_at(
+            bytes, dirs_table_start, dirs_arena_start, items_start, names_arena_start,
+            idx, dir_ok, traces_ok, traces_prefix, mut buf,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate v4 packed Codex rollouts:
+/// 1. Bounds-checks parent-dir and basename arenas.
+/// 2. Independently checks each parent dir stamp (`dir_ok[d]`) in parallel.
+/// 3. Performs real per-leaf `stat_regular_file_os` on EVERY present rollout (1-stat direct when
+///    `dir_ok[dir_idx]` is true, full 3-path priority probe fallback otherwise).
+priv fn verify_packed_rollouts(
+    home: str,
+    bytes: [u8],
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if bytes.len < 4 { return false }
+    let n_dirs = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if n_dirs > 65_535u64 { return false }
+    let dirs_table_start: u64 = 4
+    let dirs_table_bytes = n_dirs * ROLLOUT_DIR_ENTRY_BYTES
+    if dirs_table_bytes > bytes.len - dirs_table_start { return false }
+    let dirs_arena_len_off = dirs_table_start + dirs_table_bytes
+    if dirs_arena_len_off + 4 > bytes.len { return false }
+    let dirs_arena_len = std.bytes.load_u32_le(bytes, dirs_arena_len_off).to_u64()
+    let dirs_arena_start = dirs_arena_len_off + 4
+    if dirs_arena_len > bytes.len - dirs_arena_start { return false }
+
+    for d in 0..n_dirs {
+        let doff = dirs_table_start + d * ROLLOUT_DIR_ENTRY_BYTES
+        if bytes[doff] > 1u8 || bytes[doff + 1] > 1u8 { return false }
+        let d_off = std.bytes.load_u32_le(bytes, doff + 42).to_u64()
+        let d_len = std.bytes.load_u32_le(bytes, doff + 46).to_u64()
+        if d_off > dirs_arena_len || d_len > dirs_arena_len - d_off { return false }
+    }
+
+    let traces_off = dirs_arena_start + dirs_arena_len
+    if traces_off + 46 > bytes.len { return false }
+    let traces_has_stamp = bytes[traces_off]
+    if traces_has_stamp > 1u8 { return false }
+    let .Some(traces_stamp) = unpack_dir_stamp_raw(bytes, traces_off + 1) else { return false }
+
+    let n_rollouts = std.bytes.load_u32_le(bytes, traces_off + 42).to_u64()
+    let items_start = traces_off + 46
+    let max_items = (bytes.len - items_start) / ROLLOUT_ITEM_BYTES
+    if n_rollouts > max_items { return false }
+    let names_arena_start = items_start + n_rollouts * ROLLOUT_ITEM_BYTES
+    let names_arena_len = bytes.len - names_arena_start
+    if n_rollouts == 0 {
+        return n_dirs == 0 && names_arena_len == 0
+    }
+
+    for i in 0..n_rollouts {
+        let eoff = items_start + i * ROLLOUT_ITEM_BYTES
+        let dir_idx = std.bytes.load_u16_le(bytes, eoff).to_u64()
+        let kind = bytes[eoff + 2]
+        let name_off = std.bytes.load_u32_le(bytes, eoff + 19).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, eoff + 23).to_u64()
+        if dir_idx >= n_dirs || kind > ROLLOUT_TRACES_ZST || name_len == 0 { return false }
+        if name_off > names_arena_len || name_len > names_arena_len - name_off { return false }
+    }
+
+    // Validate per-dir stamps (bounded worker fan-out to avoid oversubscribing concurrent warm walks).
+    let dir_ok: Vec<bool> = Vec.filled<bool>(n_dirs, false)
+    if n_dirs > 0 {
+        let d_chunk: u64 = 32u64
+        let pool_w = std.tasks.Tasks.width()
+        let cap_w = if pool_w <= 1 { 1u64 } else if pool_w > 8u64 { 8u64 } else { pool_w }
+        let d_chunks = (n_dirs - 1) / d_chunk + 1
+        let d_workers = if d_chunks < cap_w { d_chunks } else { cap_w }
+        if d_workers <= 1 {
+            let buf = std.bytes.Bytes.with_capacity(128)
+            let local: Vec<(u64, bool)> = []
+            verify_rollout_dir_range(bytes, dirs_table_start, dirs_arena_start, 0, n_dirs, mut buf, mut local)
+            for pair in move local { dir_ok[pair.0] = pair.1 }
+        } else {
+            let d_next = std.sync.Atomic.new<u64>(0u64)
+            let d_batches: Vec<Vec<(u64, bool)>> = std.tasks.run_workers(d_workers) { _wid =>
+                let buf = std.bytes.Bytes.with_capacity(128)
+                let local: Vec<(u64, bool)> = []
+                loop {
+                    let start = d_next.fetch_add(d_chunk, std.sync.Ordering.Relaxed)
+                    if start >= n_dirs { break }
+                    let end = if start + d_chunk < n_dirs { start + d_chunk } else { n_dirs }
+                    verify_rollout_dir_range(bytes, dirs_table_start, dirs_arena_start, start, end, mut buf, mut local)
+                }
+                move local
+            }
+            for b in move d_batches {
+                for pair in move b { dir_ok[pair.0] = pair.1 }
+            }
+        }
+    }
+
+    let traces_prefix = "${home}/traces/codex/sessions/"
+    let traces_ok = if traces_has_stamp == 1u8 {
+        match stat_dir_stamp("${home}/traces/codex/sessions", false) {
+            .Some(cur) => cur == traces_stamp
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    let chunk: u64 = 32u64
+    let pool_w = std.tasks.Tasks.width()
+    let cap_w = if pool_w <= 1 { 1u64 } else if pool_w > 10u64 { 10u64 } else { pool_w }
+    let max_chunks = (n_rollouts - 1) / chunk + 1
+    let n_workers = if max_chunks < cap_w { max_chunks } else { cap_w }
+    let dir_ok_view = dir_ok.view_of()
+    if n_workers <= 1 {
+        let buf = std.bytes.Bytes.with_capacity(256)
+        return verify_packed_rollout_range(
+            bytes, dirs_table_start, dirs_arena_start, items_start, names_arena_start,
+            0, n_rollouts, dir_ok_view, traces_ok, traces_prefix, mut buf,
+        )
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let failed = std.sync.Atomic.new<bool>(false)
+    let _ = std.tasks.run_workers(n_workers) { _wid =>
+        let buf = std.bytes.Bytes.with_capacity(256)
+        loop {
+            if failed.load(std.sync.Ordering.Relaxed) { break }
+            let start = next.fetch_add(chunk, std.sync.Ordering.Relaxed)
+            if start >= n_rollouts { break }
+            let end = if start + chunk < n_rollouts { start + chunk } else { n_rollouts }
+            if !verify_packed_rollout_range(
+                bytes, dirs_table_start, dirs_arena_start, items_start, names_arena_start,
+                start, end, dir_ok_view, traces_ok, traces_prefix, mut buf,
+            ) {
+                failed.store(true, std.sync.Ordering.Relaxed)
+                break
+            }
+        }
+        true
+    }
+    !failed.load(std.sync.Ordering.Acquire)
+}
+
+/// Persist the lightweight warm `activity-v1.bin` v5 snapshot with `now_ns_opt` (captured at
+/// `t=0` BEFORE Codex rollout resolution) and `home_opt` for TOCTOU-safe per-dir stamping.
+pub fn save_activity_snapshot_at(
+    activity_path: str,
+    cutoff: i64,
+    now_ns_opt: Option<i64>,
+    home_opt: Option<str>,
+    tz_sig: str,
+    pricing_sig: str,
+    rollouts: [ActivityRolloutDep],
+    activity: ActivityIndex,
+    deps: ActivityDepsDigest,
+) needs { std.sys.Fs } {
+    let encoded = std.buf.new<u8>()
+    encoded.push_str(ACTIVITY_MAGIC)
+    encoded.push(ACTIVITY_VERSION)
+    bind.Pack.pack(cutoff, mut encoded)
+    bind.Pack.pack(tz_sig, mut encoded)
+    bind.Pack.pack(pricing_sig, mut encoded)
+    bind.Pack.pack(deps, mut encoded)
+    if !pack_rollouts_v4(rollouts, now_ns_opt, home_opt, mut encoded) {
+        return
+    }
+    if !pack_activity_section_compact(activity, mut encoded) {
+        return
+    }
+    let checksum = std.hash.wyhash(encoded.view_of(), 0)
+    bind.put_le(mut encoded, checksum, 8)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(activity_path)?) } catch { std.NotFound => .None }
+    if parent_opt is .Some(dir) {
+        let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+    }
+    let _ = std.sys.Fs.write_atomic(activity_path, encoded.view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Pre-read and checksum-verified `activity-v1.bin` handle so Wave 3B `loader.blood` can read
+/// and `wyhash` the snapshot before spawning worker fan-out (eliminating preemption gaps).
+pub struct CheckedActivityFile {
+    priv raw: Vec<u8>
+    pub pricing_sig: str
+    pub deps: ActivityDepsDigest
+    priv rollout_start: u64
+    priv rollout_end: u64
+    priv activity_start: u64
+    priv activity_end: u64
+}
+
+priv fn parse_checked_activity_meta(
+    bytes: [u8],
+    tz_sig: str,
+    want_cutoff: i64,
+) -> Option<(str, ActivityDepsDigest, u64, u64, u64, u64)> fails { std.Malformed, bind.TooLarge } {
+    if bytes.len < 8 { fail std.Malformed { at: bytes.len } }
+    let body = bytes[..bytes.len - 8]
+    let r = bind.reader_with_limit(body, ACTIVITY_MAX_BYTES)?
+    bind.expect_header(body, mut r, ACTIVITY_MAGIC, ACTIVITY_VERSION)?
+    if std.hash.wyhash(body, 0) != std.bytes.load_u64_le(bytes, body.len) {
+        fail std.Malformed { at: body.len }
+    }
+    let cutoff: i64 = bind.Pack.unpack(body, mut r)?
+    let tz: str = bind.Pack.unpack(body, mut r)?
+    let pricing_sig: str = bind.Pack.unpack(body, mut r)?
+    if cutoff != want_cutoff || tz != tz_sig { return .None }
+    let deps: ActivityDepsDigest = bind.Pack.unpack(body, mut r)?
+
+    let ro_size = bind.get_le(body, mut r, 8)?
+    let rollout_start = r.at
+    if ro_size > body.len - rollout_start { fail std.Malformed { at: rollout_start } }
+    r.at += ro_size
+    let rollout_end = r.at
+
+    let act_size = bind.get_le(body, mut r, 8)?
+    let activity_start = r.at
+    if act_size > body.len - activity_start { fail std.Malformed { at: activity_start } }
+    r.at += act_size
+    let activity_end = r.at
+    bind.finished(body, r)?
+
+    .Some((move pricing_sig, deps, rollout_start, rollout_end, activity_start, activity_end))
+}
+
+pub fn read_activity_file_checked(
+    activity_path: str,
+    tz_sig: str,
+    want_cutoff: i64,
+) -> Option<CheckedActivityFile> needs { std.sys.Fs } {
+    let raw_b = std.sys.Fs.read_regular_bounded(activity_path, ACTIVITY_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let raw = std.bytes.Bytes.into_vec(move raw_b)
+    let meta = parse_checked_activity_meta(raw.view_of(), tz_sig, want_cutoff) catch {
+        std.Malformed { .. } => return .None
+        bind.TooLarge { .. } => return .None
+    }
+    let .Some((pricing_sig, deps, rollout_start, rollout_end, activity_start, activity_end)) = move meta else {
+        return .None
+    }
+    .Some(CheckedActivityFile {
+        raw: move raw,
+        pricing_sig: move pricing_sig,
+        deps,
+        rollout_start,
+        rollout_end,
+        activity_start,
+        activity_end,
+    })
+}
+
+pub fn prepare_checked_activity(
+    checked: CheckedActivityFile,
+    home: str,
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> Option<PreparedActivitySnapshot> needs { std.sys.Fs, std.tasks.Tasks } {
+    let bytes = checked.raw.view_of()
+    let rollout_bytes = bytes[checked.rollout_start..checked.rollout_end]
+    let activity_bytes = bytes[checked.activity_start..checked.activity_end]
+    let allow_opencode = checked.deps.opencode.count > 0
+
+    let (rollouts_ok, range_opt) = scope {
+        let range_job = fork {
+            build_range_from_packed_activity(
+                activity_bytes, today_day_num, num_days, harness_filter, group_mode, allow_opencode,
+            )
+        }
+        let ok = verify_packed_rollouts(home, rollout_bytes)
+        let ropt = std.tasks.Task.join_ok(move range_job)
+        (ok, move ropt)
+    }
+    if !rollouts_ok { return .None }
+    let .Some(range) = move range_opt else { return .None }
+    .Some(PreparedActivitySnapshot {
+        pricing_sig: checked.pricing_sig.clone(),
+        deps: checked.deps,
+        range: move range,
+    })
+}
+
+/// Read `activity-v1.bin` safely (FIFO-safe bounded read + full checksum), validate cutoff, TZ,
+/// and Codex rollouts, and speculatively prepare `RangeData`. Callers MUST discard the result
+/// unless pricing, all 6 harnesses' leaf/DB/WAL deps, and completeness all match.
+pub fn prepare_activity_snapshot(
+    activity_path: str,
+    tz_sig: str,
+    want_cutoff: i64,
+    home: str,
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> Option<PreparedActivitySnapshot> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(checked) = read_activity_file_checked(activity_path, tz_sig, want_cutoff) else {
+        return .None
+    }
+    prepare_checked_activity(checked, home, today_day_num, num_days, harness_filter, group_mode)
 }

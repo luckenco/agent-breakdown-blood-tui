@@ -1,0 +1,503 @@
+namespace agent_breakdown_blood_tui
+
+pub const SCAN_READ_CAP: u64 = 524_288
+pub const SCAN_LINE_CAP: u64 = 8_192
+priv const SCAN_LINE_SHRINK_CAP: u64 = 524_288
+priv const SMALL_ZST_WHOLE_MAX_COMP: u64 = 1_048_576
+priv const SMALL_ZST_WHOLE_MAX_OUT: u64 = 4_194_304
+priv const LARGE_ZST_WHOLE_MIN_COMP: u64 = 262_144
+priv const LARGE_ZST_WHOLE_MAX_COMP: u64 = 4_194_304
+priv const LARGE_ZST_WHOLE_MAX_OUT: u64 = 16_777_216
+priv const LARGE_WF_MAX_CONCURRENT: u64 = 4
+priv const ZSTD_MAX_WINDOW: u64 = 33_554_432
+priv const ZSTD_OUT_SHRINK_CAP: u64 = 524_288
+priv const CODEX_STREAM_BATCH_SHRINK_CAP: u64 = 524_288
+
+/// Worker-local pricing lookup cache: 1-slot `last_key` fast path + tiny `Map<str, Option<u64>>`
+/// mapping raw model keys to dense indices in `PricingCatalog.rates`.
+pub struct PricingMemo {
+    priv has_last: bool = false
+    priv last_key: str = ""
+    priv last_idx: Option<u64> = .None
+    priv map: Map<str, Option<u64>> = Map.with_capacity(64)
+}
+
+pub fn PricingMemo.new() -> PricingMemo {
+    PricingMemo {}
+}
+
+pub fn PricingMemo.clear(mut m: PricingMemo) {
+    m.has_last = false
+    m.last_key = ""
+    m.last_idx = .None
+    m.map.clear()
+}
+
+pub fn PricingMemo.lookup_index(mut m: PricingMemo, cat: PricingCatalog, model_key: str) -> Option<u64> {
+    if model_key.is_empty() { return .None }
+    if m.has_last && m.last_key == model_key { return m.last_idx }
+    let idx: Option<u64> = match (try m.map.index_of_str(model_key)) {
+        .Ok(slot) => m.map.values_view()[slot]
+        .Err(_) => {
+            let resolved = cat.lookup_index(model_key)
+            m.map.insert(model_key.clone(), resolved)
+            resolved
+        }
+    }
+    m.has_last = true
+    m.last_key = model_key.clone()
+    m.last_idx = idx
+    idx
+}
+
+pub fn estimate_api_cost_memo(
+    cat: PricingCatalog,
+    mut memo: PricingMemo,
+    model_key: str,
+    uncached_input: f64,
+    cache_read: f64,
+    cache_write: f64,
+    output: f64,
+    allow_tiers: bool,
+) -> f64 {
+    let .Some(idx) = memo.lookup_index(cat, model_key) else { return 0.0 }
+    estimate_api_cost_at(cat, idx, uncached_input, cache_read, cache_write, output, allow_tiers)
+}
+
+/// Shareable non-linear atomic concurrency gate for large (`<=4 MiB` comp / `<=16 MiB` out)
+/// whole-frame `.zst` decodes so peak RSS stays bounded across many OS worker threads.
+pub struct LargeWfGate {
+    priv active: std.sync.Atomic<u64>
+    priv max_concurrent: u64
+}
+
+pub fn LargeWfGate.new(max_concurrent: u64) -> LargeWfGate {
+    LargeWfGate {
+        active: std.sync.Atomic.new(0u64),
+        max_concurrent: max_concurrent,
+    }
+}
+
+pub fn LargeWfGate.default_pool() -> LargeWfGate {
+    LargeWfGate.new(LARGE_WF_MAX_CONCURRENT)
+}
+
+pub fn LargeWfGate.disabled() -> LargeWfGate {
+    LargeWfGate.new(0u64)
+}
+
+pub fn LargeWfGate.active_count(g: LargeWfGate) -> u64 {
+    g.active.load(std.sync.Ordering.Acquire)
+}
+
+priv fn LargeWfGate.try_acquire(g: LargeWfGate) -> bool {
+    if g.max_concurrent == 0 { return false }
+    let prev = g.active.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    if prev < g.max_concurrent {
+        true
+    } else {
+        let _ = g.active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+        false
+    }
+}
+
+priv fn LargeWfGate.release(g: LargeWfGate) {
+    let _ = g.active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+}
+
+/// Reusable per-worker I/O and zstd buffers (catalog-agnostic: never holds cross-catalog pricing state).
+pub struct ScanScratch {
+    pub chunk_buf: std.bytes.Bytes
+    pub line_buf: std.bytes.Bytes
+    pub str_scratch: std.bytes.Bytes
+    pub zstd_dec: std.compress.zstd.Decoder
+    pub zstd_dec_max_out: u64
+    pub zstd_scratch: std.compress.zstd.DecompressScratch
+    pub zstd_out: Vec<u8>
+    pub codex_batch: std.bytes.Bytes
+}
+
+priv fn make_zstd_decoder(max_out: u64) -> std.compress.zstd.Decoder {
+    let opts = std.compress.zstd.DecodeOptions {
+        max_out: max_out,
+        max_window: ZSTD_MAX_WINDOW,
+        reject_large_window: false,
+    }
+    std.compress.zstd.Decoder.with_options(opts)
+}
+
+/// Full worker-pool scratch with 512 KiB read buffer pre-allocated for reuse across many files.
+pub fn ScanScratch.new() -> ScanScratch {
+    ScanScratch {
+        chunk_buf: std.bytes.Bytes.with_capacity(SCAN_READ_CAP),
+        line_buf: std.bytes.Bytes.with_capacity(SCAN_LINE_CAP),
+        str_scratch: std.bytes.Bytes.with_capacity(4096),
+        zstd_dec: make_zstd_decoder(MAX_ZSTD_OUT_BYTES),
+        zstd_dec_max_out: MAX_ZSTD_OUT_BYTES,
+        zstd_scratch: std.compress.zstd.DecompressScratch.new(),
+        zstd_out: [],
+        codex_batch: std.bytes.Bytes.new(),
+    }
+}
+
+/// Lightweight single-file scratch that sizes `chunk_buf` lazily from `stat_fd` (avoids 512 KiB
+/// allocation for tiny files when called outside a persistent worker pool).
+pub fn ScanScratch.new_light() -> ScanScratch {
+    ScanScratch {
+        chunk_buf: std.bytes.Bytes.new(),
+        line_buf: std.bytes.Bytes.with_capacity(SCAN_LINE_CAP),
+        str_scratch: std.bytes.Bytes.with_capacity(1024),
+        zstd_dec: make_zstd_decoder(MAX_ZSTD_OUT_BYTES),
+        zstd_dec_max_out: MAX_ZSTD_OUT_BYTES,
+        zstd_scratch: std.compress.zstd.DecompressScratch.new(),
+        zstd_out: [],
+        codex_batch: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn shrink_zstd_out_by_cap(mut out: Vec<u8>) {
+    if out.cap() > ZSTD_OUT_SHRINK_CAP {
+        out = []
+    } else {
+        out.clear()
+    }
+}
+
+priv fn shrink_chunk_buf_by_cap(mut buf: std.bytes.Bytes) {
+    buf.clear()
+    if buf.cap() > SCAN_READ_CAP {
+        buf = std.bytes.Bytes.with_capacity(SCAN_READ_CAP)
+    }
+}
+
+pub fn ScanScratch.shrink_transient(mut s: ScanScratch) {
+    s.line_buf.clear()
+    if s.line_buf.cap() > SCAN_LINE_SHRINK_CAP {
+        s.line_buf = std.bytes.Bytes.with_capacity(SCAN_LINE_CAP)
+    }
+    s.str_scratch.clear()
+    if s.str_scratch.cap() > SCAN_LINE_SHRINK_CAP {
+        s.str_scratch = std.bytes.Bytes.with_capacity(4096)
+    }
+    shrink_zstd_out_by_cap(mut s.zstd_out)
+    shrink_chunk_buf_by_cap(mut s.chunk_buf)
+    s.codex_batch.clear()
+    if s.codex_batch.cap() > CODEX_STREAM_BATCH_SHRINK_CAP {
+        s.codex_batch = std.bytes.Bytes.new()
+    }
+}
+
+@inline
+pub fn bytes_eq_str(a: [u8], want: str) -> bool {
+    let wb: [u8] = want
+    if a.len != wb.len { return false }
+    for i in 0..a.len {
+        if a[i] != wb[i] { return false }
+    }
+    true
+}
+
+priv fn ensure_chunk_cap_for_fd(fd: std.os.Fd, mut chunk_buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    if chunk_buf.cap() >= SCAN_READ_CAP { return }
+    let want: u64 = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) if st.kind is .File => {
+            let plus1 = if st.len < SCAN_READ_CAP { st.len + 1 } else { SCAN_READ_CAP }
+            if plus1 < 65536 { 65536 } else { plus1 }
+        }
+        _ => 65536,
+    }
+    if chunk_buf.cap() < want {
+        chunk_buf.reserve(want - chunk_buf.len())
+    }
+}
+
+priv fn drain_zstd_slice(
+    mut dec: std.compress.zstd.Decoder,
+    slice: [u8],
+    max_zstd_out: u64,
+    mut total_out: u64,
+    on_chunk: |[u8], bool| -> () from { on_chunk },
+) -> bool {
+    let off: u64 = 0
+    while off < slice.len {
+        let (consumed, written) = dec.drain_with(slice[off..slice.len], 0) { out_chunk =>
+            on_chunk(out_chunk, false)
+        } catch {
+            _ => return false
+        }
+        if (consumed == 0 && written == 0) || written > max_zstd_out - total_out { return false }
+        total_out += written
+        off += consumed
+    }
+    true
+}
+
+/// Stream decoded chunks from a plain `.jsonl` or `.jsonl.zst` file using reusable `ScanScratch`
+/// and a `LargeWfGate` concurrency cap for large (`<=4 MiB` comp / `<=16 MiB` out) whole-frame `.zst`
+/// decodes. Passes `is_whole_file = true` when the entire file is delivered in a single buffer.
+pub fn for_each_chunk_file_gated_with(
+    path: str,
+    max_zstd_out: u64,
+    mut scratch: ScanScratch,
+    gate: LargeWfGate,
+    on_chunk: |[u8], bool| -> () from { on_chunk },
+) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    scratch.chunk_buf.clear()
+    ensure_chunk_cap_for_fd(fd, mut scratch.chunk_buf)
+
+    if path.ends_with(".zst") {
+        // Determine bounded whole-frame cap: up to 4 MiB comp / 16 MiB out when a concurrency
+        // gate slot is available, otherwise 1 MiB comp / 4 MiB out (always << 32 MiB window cap).
+        let file_len_hint: u64 = match (try std.sys.Fs.stat_fd(fd)) {
+            .Ok(st) if st.kind is .File => st.len
+            _ => 0u64
+        }
+        let wf_comp_cap = SMALL_ZST_WHOLE_MAX_COMP
+        let wf_out_cap = SMALL_ZST_WHOLE_MAX_OUT
+        let acquired_large = false
+        if file_len_hint >= LARGE_ZST_WHOLE_MIN_COMP && file_len_hint <= LARGE_ZST_WHOLE_MAX_COMP {
+            if gate.try_acquire() {
+                acquired_large = true
+                wf_comp_cap = LARGE_ZST_WHOLE_MAX_COMP
+                wf_out_cap = LARGE_ZST_WHOLE_MAX_OUT
+            }
+        }
+        defer {
+            if acquired_large { gate.release() }
+            shrink_chunk_buf_by_cap(mut scratch.chunk_buf)
+            shrink_zstd_out_by_cap(mut scratch.zstd_out)
+        }
+
+        // Skip whole-frame buffering immediately when stat_fd already knows the archive exceeds wf_comp_cap.
+        let eof = false
+        if file_len_hint == 0 || file_len_hint <= wf_comp_cap {
+            while scratch.chunk_buf.len() <= wf_comp_cap {
+                let want = (wf_comp_cap + 1) - scratch.chunk_buf.len()
+                let n = std.sys.Fs.read_some_max(fd, mut scratch.chunk_buf, want) catch {
+                    std.sys.IoError { .. } => return false
+                }
+                if n == 0 {
+                    eof = true
+                    break
+                }
+            }
+        }
+
+        if eof && scratch.chunk_buf.len() > 0 && scratch.chunk_buf.len() <= wf_comp_cap {
+            let whole_cap = if max_zstd_out < wf_out_cap { max_zstd_out } else { wf_out_cap }
+            scratch.zstd_out.clear()
+            match (try std.compress.zstd.decompress_with_scratch_into(
+                scratch.chunk_buf.view_of(), whole_cap, mut scratch.zstd_scratch, mut scratch.zstd_out,
+            )) {
+                .Ok(_) => {
+                    on_chunk(scratch.zstd_out.view_of(), true)
+                    return true
+                }
+                .Err(std.compress.zstd.Error.OutputTooLarge) => {
+                    shrink_zstd_out_by_cap(mut scratch.zstd_out)
+                    if whole_cap >= max_zstd_out { return false }
+                    // Valid archive that simply expanded past wf_out_cap: fall through to streaming Decoder.
+                }
+                .Err(_) => {
+                    shrink_zstd_out_by_cap(mut scratch.zstd_out)
+                    return false
+                }
+            }
+        }
+
+        if scratch.zstd_dec_max_out != max_zstd_out {
+            scratch.zstd_dec = make_zstd_decoder(max_zstd_out)
+            scratch.zstd_dec_max_out = max_zstd_out
+        }
+        scratch.zstd_dec.reset()
+        defer scratch.zstd_dec.reset()
+
+        let total_out: u64 = 0
+        if !scratch.chunk_buf.is_empty() {
+            if !drain_zstd_slice(mut scratch.zstd_dec, scratch.chunk_buf.view_of(), max_zstd_out, mut total_out, on_chunk) {
+                return false
+            }
+        }
+        if !eof {
+            loop {
+                scratch.chunk_buf.clear()
+                let n = std.sys.Fs.read_some_max(fd, mut scratch.chunk_buf, SCAN_READ_CAP) catch {
+                    std.sys.IoError { .. } => return false
+                }
+                if n == 0 { break }
+                if !drain_zstd_slice(mut scratch.zstd_dec, scratch.chunk_buf.view_of(), max_zstd_out, mut total_out, on_chunk) {
+                    return false
+                }
+            }
+        }
+        let fin_total = scratch.zstd_dec.finish_with_reuse { out_chunk =>
+            on_chunk(out_chunk, false)
+        } catch {
+            _ => return false
+        }
+        // finish_with_reuse returns cumulative decoded bytes for the stream.
+        if fin_total > max_zstd_out { return false }
+        return true
+    }
+
+    loop {
+        scratch.chunk_buf.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut scratch.chunk_buf, SCAN_READ_CAP) catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { break }
+        on_chunk(scratch.chunk_buf.view_of(), false)
+    }
+    true
+}
+
+priv fn feed_lines_chunk(
+    chunk: [u8],
+    mut line_buf: std.bytes.Bytes,
+    mut skip_oversized: bool,
+    mut had_oversized: bool,
+    on_line: |[u8]| -> () from { on_line },
+) {
+    let start: u64 = 0
+    while start < chunk.len {
+        let i = std.bytes.find_byte(chunk, start, chunk.len, '\n')
+        if i == chunk.len { break }
+        let seg = chunk[start..i]
+        if skip_oversized {
+            skip_oversized = false
+        } else if line_buf.is_empty() {
+            if seg.len > MAX_LINE_BYTES {
+                had_oversized = true
+            } else {
+                let end = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
+                if end > 0 { on_line(seg[..end]) }
+            }
+        } else {
+            if line_buf.len() + seg.len <= MAX_LINE_BYTES {
+                line_buf.push_bytes(seg)
+                let v = line_buf.view_of()
+                let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
+                if end > 0 { on_line(v[..end]) }
+            } else {
+                had_oversized = true
+            }
+            line_buf.clear()
+        }
+        start = i + 1
+    }
+    if start < chunk.len && !skip_oversized {
+        let tail = chunk[start..chunk.len]
+        if line_buf.len() + tail.len > MAX_LINE_BYTES {
+            line_buf.clear()
+            skip_oversized = true
+            had_oversized = true
+        } else {
+            line_buf.push_bytes(tail)
+        }
+    }
+}
+
+priv fn flush_pending_line(
+    line_buf: std.bytes.Bytes,
+    on_line: |[u8]| -> () from { on_line },
+) {
+    let v = line_buf.view_of()
+    let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
+    if end > 0 { on_line(v[..end]) }
+}
+
+/// Stream lines from a plain `.jsonl` or `.jsonl.zst` file using reusable `ScanScratch`.
+/// Line-length cap (`MAX_LINE_BYTES`) is checked before optional trailing `\r` stripping.
+pub fn for_each_line_file_with(
+    path: str,
+    max_zstd_out: u64,
+    mut scratch: ScanScratch,
+    on_line: |[u8]| -> () from { on_line },
+) -> bool needs { std.sys.Fs } {
+    scratch.line_buf.clear()
+    let skip_oversized = false
+    let had_oversized = false
+    let line_buf = std.mem.replace(mut scratch.line_buf, std.bytes.Bytes.new())
+
+    let gate = LargeWfGate.disabled()
+    let ok = for_each_chunk_file_gated_with(path, max_zstd_out, mut scratch, gate) { chunk, _is_whole =>
+        feed_lines_chunk(chunk, mut line_buf, mut skip_oversized, mut had_oversized, on_line)
+    }
+    if ok && !skip_oversized && !line_buf.is_empty() {
+        flush_pending_line(line_buf, on_line)
+    }
+    scratch.line_buf = move line_buf
+    scratch.shrink_transient()
+    ok && !had_oversized
+}
+
+/// Weighted atomic work-stealing schedule over `0..count` sorted descending by weight.
+/// Workers loop `while q.claim() is .Some(idx) { ... }` inside `std.tasks.run_workers(q.worker_count())`,
+/// keeping a persistent `ScanScratch` (and optional `PricingMemo`) per OS worker thread, then call
+/// `reassemble_indexed(count, move batches)` to restore exact `0..count` discovery order.
+pub struct WeightedWorkQueue {
+    priv order: Vec<u64>
+    priv next: std.sync.Atomic<u64>
+    priv workers: u64
+}
+
+pub fn WeightedWorkQueue.new(
+    count: u64,
+    weight: |u64| -> u64 from {},
+) -> WeightedWorkQueue needs { std.tasks.Tasks } {
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i) }
+    if count > 1 {
+        order.sort_unstable_by { a, b => weight(b).cmp(weight(a)) }
+    }
+    let pool_w = if count <= 1 { 1u64 } else { std.tasks.Tasks.width() }
+    let workers = if count == 0 {
+        0u64
+    } else if pool_w <= 1 {
+        1u64
+    } else if count < pool_w {
+        count
+    } else {
+        pool_w
+    }
+    WeightedWorkQueue {
+        order: move order,
+        next: std.sync.Atomic.new<u64>(0u64),
+        workers,
+    }
+}
+
+@inline
+pub fn WeightedWorkQueue.worker_count(q: WeightedWorkQueue) -> u64 {
+    q.workers
+}
+
+@inline
+pub fn WeightedWorkQueue.claim(q: WeightedWorkQueue) -> Option<u64> {
+    let pos = q.next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    if pos >= q.order.len() { .None } else { .Some(q.order[pos]) }
+}
+
+/// Restore exact original index order `0..count` from per-worker `(orig_idx, value)` batches.
+pub fn reassemble_indexed<U>(
+    count: u64,
+    move batches: Vec<Vec<(u64, U)>>,
+) -> Vec<U> {
+    if count == 0 { return [] }
+    let slots: Vec<Option<U>> = Vec.with_capacity(count)
+    for _ in 0..count { slots.push(.None) }
+    for batch in move batches {
+        for pair in move batch {
+            let (idx, val) = move pair
+            slots[idx] = .Some(move val)
+        }
+    }
+    let out: Vec<U> = Vec.with_capacity(count)
+    for slot in move slots {
+        if move slot is .Some(v) { out.push(v) }
+    }
+    out
+}

@@ -9,159 +9,90 @@ priv fn dummy_empty_session(harness: str) -> SessionData {
     SessionData { harness: harness.clone(), start_day_num: 0, models_used: [], days: [] }
 }
 
-priv fn load_pi_family_cached(
+/// Weighted CPU cost heuristic for the unified cross-harness work queue:
+/// zstd archives decompress at ~435 MB/s compressed (~8x plain Codex prefilter), while
+/// plain JSONL Pull parsing costs ~2x plain Codex reverse-chunk byte-prefiltering.
+priv fn weighted_job_cost(size: u64, is_zst: bool, is_codex: bool) -> u64 {
+    let base = if size == 0 { 1u64 } else { size }
+    if is_zst {
+        if base > std.u64.MAX / 8 { std.u64.MAX } else { base * 8 }
+    } else if !is_codex {
+        if base > std.u64.MAX / 2 { std.u64.MAX } else { base * 2 }
+    } else {
+        base
+    }
+}
+
+priv fn parse_pi_files(
     harness: str,
-    roots: [str],
+    files: [CachedFileKey],
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    start_cutoff_day: i64,
-    use_snapshot: bool,
-    mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
-    let seen_stems: Set<str> = Set.new()
-    let ordered_files: Vec<FileEntryMeta> = []
-    let cur_deps: Vec<CachedFileKey> = []
-    let walk_ok = true
+) -> (bool, Vec<SessionData>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if files.len == 0 { return (true, []) }
+    let q = WeightedWorkQueue.new(files.len) { i =>
+        weighted_job_cost(files[i].size, files[i].path.ends_with(".zst"), false)
+    }
+    let batches: Vec<Vec<(u64, (bool, PiParsedFile))>> = std.tasks.run_workers(q.worker_count()) { _wid =>
+        let scratch = ScanScratch.new()
+        let memo = PricingMemo.new()
+        let local: Vec<(u64, (bool, PiParsedFile))> = []
+        while q.claim() is .Some(i) {
+            let res = parse_pi_file_events_with_memo(harness, files[i].path, tz, pricing, mut scratch, mut memo)
+            local.push((i, move res))
+        }
+        local
+    }
+    let results = reassemble_indexed(files.len, move batches)
+    let all_ok = true
+    let parsed: Vec<PiParsedFile> = Vec.with_capacity(results.len())
+    for result in move results {
+        let (ok, pf) = move result
+        if ok { parsed.push(pf) } else { all_ok = false }
+    }
+    (all_ok, merge_pi_parsed_files(move parsed))
+}
 
-    for r in 0..roots.len {
-        let (rok, files) = walk_jsonl_files(roots[r], tz, start_cutoff_day)
-        if !rok { walk_ok = false }
-        for i in 0..files.len() {
-            let stem = canonical_session_stem(files[i].path)
-            if seen_stems.insert(stem) {
-                ordered_files.push(files[i].clone())
-                cur_deps.push(CachedFileKey {
-                    path: files[i].path.clone(),
-                    mtime_ns: files[i].mtime_ns,
-                    size: files[i].size,
+priv fn apply_antigravity_misses(
+    agy_walk_ok: bool,
+    items: [CachedFileKey],
+    move parsed_misses: Vec<(CachedFileKey, bool, Option<SessionData>)>,
+    mut cache: CacheIndex,
+) -> (bool, Vec<SessionData>) {
+    let failed_paths: Set<str> = Set.new()
+    for result in move parsed_misses {
+        let (fe, ok, sess_opt) = move result
+        if !ok {
+            if cache.session_files.remove(fe.path) is .Some(_) {
+                cache.dirty = true
+            }
+            failed_paths.insert(fe.path)
+            continue
+        }
+        match sess_opt {
+            .Some(s) => {
+                cache.session_files.insert(fe.path, CachedSessionFile {
+                    mtime_ns: fe.mtime_ns,
+                    size: fe.size,
+                    valid: true,
+                    session: s,
+                })
+            }
+            .None => {
+                cache.session_files.insert(fe.path, CachedSessionFile {
+                    mtime_ns: fe.mtime_ns,
+                    size: fe.size,
+                    valid: false,
+                    session: dummy_empty_session("antigravity"),
                 })
             }
         }
-    }
-
-    if use_snapshot && walk_ok {
-        if harness == "pi" && file_keys_match(cur_deps.view_of(), cache.pi_deps.view_of())
-            && (!cur_deps.is_empty() || cache.pi_sessions.is_empty()) {
-            return cache.pi_sessions.clone()
-        }
-        if harness == "omp" && file_keys_match(cur_deps.view_of(), cache.omp_deps.view_of())
-            && (!cur_deps.is_empty() || cache.omp_sessions.is_empty()) {
-            return cache.omp_sessions.clone()
-        }
-    }
-
-    let parsed_res: Vec<(bool, PiParsedFile)> = std.tasks.par_map_dynamic(
-        ordered_files.view_of(),
-        4u64,
-        { fe =>
-            parse_pi_file_events(harness, fe.path, tz, pricing)
-        },
-    )
-    let all_ok = walk_ok
-    let parsed: Vec<PiParsedFile> = Vec.with_capacity(parsed_res.len())
-    for i in 0..parsed_res.len() {
-        let (ok, pf) = parsed_res[i].clone()
-        if !ok {
-            all_ok = false
-        } else {
-            parsed.push(pf)
-        }
-    }
-    let out = merge_pi_parsed_files(parsed.view_of())
-
-    if use_snapshot {
-        if all_ok {
-            if harness == "pi" {
-                cache.pi_deps = cur_deps
-                cache.pi_sessions = out.clone()
-                cache.dirty = true
-            } else if harness == "omp" {
-                cache.omp_deps = cur_deps
-                cache.omp_sessions = out.clone()
-                cache.dirty = true
-            }
-        } else {
-            // Evict any stale snapshot so a failed rebuild cannot persist obsolete data.
-            if harness == "pi" && (!cache.pi_deps.is_empty() || !cache.pi_sessions.is_empty()) {
-                cache.pi_deps = []
-                cache.pi_sessions = []
-                cache.dirty = true
-            } else if harness == "omp" && (!cache.omp_deps.is_empty() || !cache.omp_sessions.is_empty()) {
-                cache.omp_deps = []
-                cache.omp_sessions = []
-                cache.dirty = true
-            }
-        }
-    }
-    out
-}
-
-pub fn load_antigravity_cached(
-    home: str,
-    tz: time.TimeZone,
-    pricing: PricingCatalog,
-    start_cutoff_day: i64,
-    mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
-    let (_, items) = collect_antigravity_transcripts(home, tz, start_cutoff_day)
-    let misses: Vec<FileEntryMeta> = []
-    for i in 0..items.len() {
-        let (_, fe) = items[i].clone()
-        let hit = match cache.session_files.get_view_str(fe.path) {
-            .Some(c) => c.mtime_ns == fe.mtime_ns && c.size == fe.size
-            .None => false
-        }
-        if !hit {
-            misses.push(fe)
-        }
-    }
-
-    let failed_paths: Set<str> = Set.new()
-    if !misses.is_empty() {
-        let parsed_misses: Vec<(FileEntryMeta, bool, Option<SessionData>)> = std.tasks.par_map_dynamic(
-            misses.view_of(),
-            4u64,
-            { fe =>
-                let (ok, res) = parse_antigravity_single_file(fe.path, tz, pricing)
-                (fe.clone(), ok, res)
-            },
-        )
-        for i in 0..parsed_misses.len() {
-            let (fe, ok, sess_opt) = parsed_misses[i].clone()
-            if !ok {
-                if cache.session_files.remove(fe.path) is .Some(_) {
-                    cache.dirty = true
-                }
-                failed_paths.insert(fe.path)
-                continue
-            }
-            match sess_opt {
-                .Some(s) => {
-                    cache.session_files.insert(fe.path.clone(), CachedSessionFile {
-                        path: fe.path,
-                        mtime_ns: fe.mtime_ns,
-                        size: fe.size,
-                        valid: true,
-                        session: s,
-                    })
-                }
-                .None => {
-                    cache.session_files.insert(fe.path.clone(), CachedSessionFile {
-                        path: fe.path,
-                        mtime_ns: fe.mtime_ns,
-                        size: fe.size,
-                        valid: false,
-                        session: dummy_empty_session("antigravity"),
-                    })
-                }
-            }
-            cache.dirty = true
-        }
+        cache.dirty = true
     }
 
     let out: Vec<SessionData> = []
-    for i in 0..items.len() {
-        let (_, fe) = items[i].clone()
+    for i in 0..items.len {
+        let fe = items[i]
         if failed_paths.contains(fe.path) { continue }
         if cache.session_files.get_view_str(fe.path) is .Some(c) {
             if c.valid && c.mtime_ns == fe.mtime_ns && c.size == fe.size {
@@ -169,245 +100,147 @@ pub fn load_antigravity_cached(
             }
         }
     }
-    out
+    (agy_walk_ok && failed_paths.is_empty(), move out)
 }
 
-pub fn load_claude_cached(
-    home: str,
-    tz: time.TimeZone,
-    pricing: PricingCatalog,
-    start_cutoff_day: i64,
-    mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
-    let traces = std.path.join(home, "traces")
-    let roots: [str; 2] = [
-        "${home}/.claude/projects",
-        "${traces}/claude/projects",
-    ]
-    let seen_stems: Set<str> = Set.new()
-    let ordered_files: Vec<FileEntryMeta> = []
-    for r in 0..2u64 {
-        let (_, files) = walk_jsonl_files(roots[r], tz, start_cutoff_day)
-        for i in 0..files.len() {
-            let stem = canonical_session_stem(files[i].path)
-            if seen_stems.insert(stem) {
-                ordered_files.push(files[i].clone())
-            }
-        }
-    }
-
-    let misses: Vec<FileEntryMeta> = []
-    for i in 0..ordered_files.len() {
-        let fe = ordered_files[i].clone()
-        let hit = match cache.claude_files.get_view_str(fe.path) {
+priv fn collect_antigravity_misses(items: [CachedFileKey], cache: CacheIndex) -> Vec<CachedFileKey> {
+    let misses: Vec<CachedFileKey> = []
+    for i in 0..items.len {
+        let fe = items[i]
+        let hit = match cache.session_files.get_view_str(fe.path) {
             .Some(c) => c.mtime_ns == fe.mtime_ns && c.size == fe.size
             .None => false
         }
         if !hit {
-            misses.push(fe)
+            misses.push(fe.clone())
         }
     }
-
-    let failed_paths: Set<str> = Set.new()
-    if !misses.is_empty() {
-        let parsed_misses: Vec<(FileEntryMeta, bool, ClaudeParsedFile)> = std.tasks.par_map_dynamic(
-            misses.view_of(),
-            4u64,
-            { fe =>
-                let (ok, res) = parse_claude_single_file(fe.path, tz, pricing)
-                (fe.clone(), ok, res)
-            },
-        )
-        for i in 0..parsed_misses.len() {
-            let (fe, ok, pf) = parsed_misses[i].clone()
-            if !ok {
-                if cache.claude_files.remove(fe.path) is .Some(_) {
-                    cache.dirty = true
-                }
-                failed_paths.insert(fe.path)
-                continue
-            }
-            cache.claude_files.insert(fe.path.clone(), CachedClaudeFile {
-                path: fe.path,
-                mtime_ns: fe.mtime_ns,
-                size: fe.size,
-                parsed: pf,
-            })
-            cache.dirty = true
-        }
-    }
-
-    let all_parsed: Vec<ClaudeParsedFile> = Vec.with_capacity(ordered_files.len())
-    for i in 0..ordered_files.len() {
-        let fe = ordered_files[i].clone()
-        if failed_paths.contains(fe.path) { continue }
-        if cache.claude_files.get_view_str(fe.path) is .Some(c) {
-            if c.mtime_ns == fe.mtime_ns && c.size == fe.size {
-                all_parsed.push(c.parsed.clone())
-            }
-        }
-    }
-    merge_claude_parsed_files(all_parsed.view_of())
+    misses
 }
 
-priv fn load_codex_cached(
-    home: str,
+priv fn parse_antigravity_misses(
+    misses: [CachedFileKey],
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    start_cutoff_day: i64,
+) -> Vec<(CachedFileKey, bool, Option<SessionData>)> needs { std.sys.Fs, std.tasks.Tasks } {
+    if misses.len == 0 { return [] }
+    let q = WeightedWorkQueue.new(misses.len) { i =>
+        weighted_job_cost(misses[i].size, misses[i].path.ends_with(".zst"), false)
+    }
+    let batches: Vec<Vec<(u64, (CachedFileKey, bool, Option<SessionData>))>> = std.tasks.run_workers(q.worker_count()) { _wid =>
+        let scratch = ScanScratch.new()
+        let memo = PricingMemo.new()
+        let local: Vec<(u64, (CachedFileKey, bool, Option<SessionData>))> = []
+        while q.claim() is .Some(i) {
+            let fe = misses[i]
+            let (ok, res) = parse_antigravity_single_file_with_memo(fe.path, tz, pricing, mut scratch, mut memo)
+            local.push((i, (fe.clone(), ok, move res)))
+        }
+        local
+    }
+    reassemble_indexed(misses.len, move batches)
+}
+
+pub fn load_antigravity_cached(
+    items: [CachedFileKey],
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
     mut cache: CacheIndex,
 ) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
+    let misses = collect_antigravity_misses(items, cache)
+    let parsed_misses = parse_antigravity_misses(misses.view_of(), tz, pricing)
+    let (_, out) = apply_antigravity_misses(true, items, move parsed_misses, mut cache)
+    out
+}
+
+priv fn codex_rollouts_match(
+    home: str,
+    rollouts: [CachedRollout],
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let matches: Vec<bool> = std.tasks.par_map_dynamic(rollouts, 16u64, { item =>
+        rollout_file_matches(home, item.source, item.file)
+    })
+    for same in matches {
+        if !same { return false }
+    }
+    true
+}
+
+priv fn stat_codex_watch(home: str) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
     let traces = std.path.join(home, "traces")
-    let db_watch: [str; 4] = [
+    let watch: [str; 7] = [
         "${home}/.codex/state_5.sqlite",
         "${home}/.codex/state_5.sqlite-wal",
         "${traces}/codex/state_5.sqlite",
         "${traces}/codex/state_5.sqlite-wal",
-    ]
-    let (db_stat_ok, cur_db_deps) = stat_file_keys(db_watch)
-    let threads: Vec<CodexThreadRec> = if db_stat_ok
-        && file_keys_match(cur_db_deps.view_of(), cache.codex_db_deps.view_of())
-        && (!cur_db_deps.is_empty() || cache.codex_threads.is_empty()) {
-        cache.codex_threads.clone()
-    } else {
-        let (db_ok, tmap) = read_codex_sqlite_threads(home)
-        let tvec = tmap.values()
-        if db_stat_ok && db_ok {
-            cache.codex_db_deps = cur_db_deps
-            cache.codex_threads = tvec.clone()
-            cache.dirty = true
-        } else if !cache.codex_db_deps.is_empty() || !cache.codex_threads.is_empty() {
-            cache.codex_db_deps = []
-            cache.codex_threads = []
-            cache.dirty = true
-        }
-        tvec
-    }
-
-    let hist_watch: [str; 3] = [
         "${home}/.codex/history.jsonl",
         "${traces}/codex/history.jsonl",
         "${traces}/codex/history.jsonl.zst",
     ]
-    let (hist_stat_ok, cur_hist_deps) = stat_file_keys(hist_watch)
-    let prompts_by_session: Map<str, Vec<i64>> = Map.new()
-    if hist_stat_ok
-        && file_keys_match(cur_hist_deps.view_of(), cache.codex_hist_deps.view_of())
-        && (!cur_hist_deps.is_empty() || cache.codex_prompts.is_empty()) {
-        for i in 0..cache.codex_prompts.len() {
-            let item = cache.codex_prompts[i].clone()
-            prompts_by_session.insert(item.session_id, item.times)
-        }
-    } else {
-        let (hist_ok, pmap) = read_codex_history_prompts(home)
-        prompts_by_session = move pmap
-        if hist_stat_ok && hist_ok {
-            let plist: Vec<CachedPromptList> = Vec.with_capacity(prompts_by_session.len())
-            let pk = prompts_by_session.keys_view()
-            let pv = prompts_by_session.values_view()
-            for i in 0..pk.len {
-                plist.push(CachedPromptList { session_id: pk[i].clone(), times: pv[i].clone() })
-            }
-            cache.codex_hist_deps = cur_hist_deps
-            cache.codex_prompts = plist
-            cache.dirty = true
-        } else if !cache.codex_hist_deps.is_empty() || !cache.codex_prompts.is_empty() {
-            cache.codex_hist_deps = []
-            cache.codex_prompts = []
-            cache.dirty = true
-        }
-    }
-
-    // Resolve rollout token splits for active threads with tokens_used > 0.
-    let splits_by_id: Map<str, CodexTokenSplit> = Map.with_capacity(threads.len())
-    let rollout_misses: Vec<(str, FileEntryMeta, u64)> = []
-
-    for i in 0..threads.len() {
-        let th = threads[i].clone()
-        if th.tokens_used == 0 { continue }
-        let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
-        let end_day = ms_to_local_day_num(tz, end_ms)
-        if end_day < start_cutoff_day && !prompts_by_session.contains_str(th.id) { continue }
-
-        let (res_ok, rpath_opt) = resolve_codex_rollout_file(home, th.rollout_path)
-        if !res_ok { continue }
-        let .Some(rpath) = rpath_opt else { continue }
-        let (st_ok, st_opt) = stat_checked(rpath)
-        if !st_ok { continue }
-        let .Some(st) = st_opt else { continue }
-        let cached_opt = cache.rollout_splits.get_view_str(rpath)
-        let hit = match cached_opt {
-            .Some(c) => c.mtime_ns == st.modified.ns && c.size == st.len
-            .None => false
-        }
-        if hit {
-            if cached_opt is .Some(c) {
-                splits_by_id.insert(th.id, c.split)
-            }
-        } else {
-            rollout_misses.push((
-                th.id,
-                FileEntryMeta { path: rpath, mtime_ns: st.modified.ns, size: st.len },
-                th.tokens_used,
-            ))
-        }
-    }
-
-    if !rollout_misses.is_empty() {
-        let scanned: Vec<(str, FileEntryMeta, u64, bool, Option<CodexTokenSplit>)> = std.tasks.par_map_dynamic(
-            rollout_misses.view_of(),
-            4u64,
-            { item =>
-                let (tid, fe, expected) = item.clone()
-                let (ok, sp) = scan_codex_rollout_split(fe.path)
-                (tid, fe, expected, ok, sp)
-            },
-        )
-        for i in 0..scanned.len() {
-            let (tid, fe, expected, ok, sp_opt) = scanned[i].clone()
-            if !ok {
-                if cache.rollout_splits.remove(fe.path) is .Some(_) {
-                    cache.dirty = true
-                }
-                continue
-            }
-            let final_sp = match sp_opt {
-                .Some(sp) => CodexTokenSplit {
-                    total_tokens: if expected > sp.total_tokens { expected } else { sp.total_tokens },
-                    uncached: sp.uncached,
-                    cached: sp.cached,
-                    cache_write: sp.cache_write,
-                    output: sp.output,
-                }
-                .None => CodexTokenSplit {
-                    total_tokens: expected,
-                    uncached: -1,
-                    cached: 0,
-                    cache_write: 0,
-                    output: 0,
-                }
-            }
-            splits_by_id.insert(tid, final_sp)
-            cache.rollout_splits.insert(fe.path.clone(), CachedRolloutSplit {
-                path: fe.path,
-                mtime_ns: fe.mtime_ns,
-                size: fe.size,
-                split: final_sp,
-            })
-            cache.dirty = true
-        }
-    }
-
-    build_codex_sessions(threads.view_of(), prompts_by_session, splits_by_id, tz, pricing, start_cutoff_day)
+    stat_file_keys(watch)
 }
 
-priv fn load_opencode_cached(
-    home: str,
-    tz: time.TimeZone,
-    pricing: PricingCatalog,
-    start_cutoff_day: i64,
-    mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs } {
+/// Verify that Codex DB/WAL/history watch stats captured strictly before and after reading
+/// both succeeded and match identically (closes `#45.1` TOCTOU window).
+pub fn codex_watch_consistent(
+    pre_ok: bool,
+    pre_deps: [CachedFileKey],
+    post_ok: bool,
+    post_deps: [CachedFileKey],
+) -> bool {
+    pre_ok && post_ok && file_keys_match(pre_deps, post_deps)
+}
+
+priv struct PreloadedCodex {
+    pub pre_stat_ok: bool
+    pub pre_deps: Vec<CachedFileKey>
+    pub db_ok: bool
+    pub threads: Map<str, CodexThreadRec>
+    pub hist_ok: bool
+    pub prompts: Map<str, Vec<i64>>
+    pub post_stat_ok: bool
+    pub post_deps: Vec<CachedFileKey>
+}
+
+/// Speculatively preload Codex SQLite threads and prompt history on cold miss with strict
+/// pre-read and post-read `stat_codex_watch` bracketing so any concurrent DB/history write
+/// suppresses completeness instead of pairing stale data with newer stats (`#45.1`).
+priv fn preload_codex_inputs(home: str) -> PreloadedCodex needs { std.sys.Fs, std.tasks.Tasks } {
+    let (pre_stat_ok, pre_deps) = stat_codex_watch(home)
+    let ((db_ok, threads), (hist_ok, prompts)) = scope {
+        let db_job = fork { read_codex_sqlite_threads(home) }
+        let hist_job = fork { read_codex_history_prompts(home) }
+        (std.tasks.Task.join_ok(move db_job), std.tasks.Task.join_ok(move hist_job))
+    }
+    let (post_stat_ok, post_deps) = stat_codex_watch(home)
+    PreloadedCodex {
+        pre_stat_ok,
+        pre_deps: move pre_deps,
+        db_ok,
+        threads: move threads,
+        hist_ok,
+        prompts: move prompts,
+        post_stat_ok,
+        post_deps: move post_deps,
+    }
+}
+
+/// Index the old splits only on a snapshot miss. A DB/history change does not
+/// require rescanning rollouts whose resolved path, mtime and size still match.
+priv struct PriorSplit {
+    mtime_ns: i64
+    size: u64
+    split: Option<CodexTokenSplit>
+}
+
+priv enum CodexPrep {
+    Skip
+    Failed
+    Ready { rollout: Option<CachedRollout> }
+    NeedScan { source: str, file: CachedFileKey }
+}
+
+priv fn stat_opencode_watch(home: str) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
     let traces = std.path.join(home, "traces")
     let watch: [str; 4] = [
         "${home}/.local/share/opencode/opencode.db",
@@ -415,23 +248,683 @@ priv fn load_opencode_cached(
         "${traces}/opencode/opencode.sqlite",
         "${traces}/opencode/opencode.sqlite-wal",
     ]
-    let (stat_ok, cur_deps) = stat_file_keys(watch)
-    if stat_ok
-        && file_keys_match(cur_deps.view_of(), cache.opencode_deps.view_of())
-        && (!cur_deps.is_empty() || cache.opencode_sessions.is_empty()) {
-        return cache.opencode_sessions.clone()
-    }
-    let (oc_ok, sessions) = parse_opencode_harness(home, tz, pricing, start_cutoff_day)
-    if stat_ok && oc_ok {
-        cache.opencode_deps = cur_deps
-        cache.opencode_sessions = sessions.clone()
+    stat_file_keys(watch)
+}
+
+priv fn apply_opencode_refresh(
+    stat_ok: bool,
+    move current: Vec<CachedFileKey>,
+    ok: bool,
+    move records: Vec<SessionData>,
+    start_cutoff_day: i64,
+    mut cache: CacheIndex,
+) -> Option<Vec<SessionData>> {
+    // Guard against a DB appearing between watch stat and parse: never cache non-empty
+    // OpenCode sessions under an empty dependency list (matches cache hit guard).
+    if stat_ok && ok && !(current.is_empty() && !records.is_empty()) {
+        cache.opencode = SessionSnapshot { deps: move current, sessions: move records }
+        cache.opencode_cutoff = .Some(start_cutoff_day)
         cache.dirty = true
-    } else if !cache.opencode_deps.is_empty() || !cache.opencode_sessions.is_empty() {
-        cache.opencode_deps = []
-        cache.opencode_sessions = []
+        return .None
+    }
+    if !cache.opencode.deps.is_empty() || !cache.opencode.sessions.is_empty() || cache.opencode_cutoff is .Some(_) {
+        cache.opencode = SessionSnapshot {}
+        cache.opencode_cutoff = .None
         cache.dirty = true
     }
-    sessions
+    .Some(move records)
+}
+
+priv fn merge_pi_batches(
+    hit: bool,
+    count: u64,
+    box: std.sync.Mutex<Vec<Vec<(u64, (bool, PiParsedFile))>>>,
+) -> (bool, Vec<SessionData>) {
+    if hit { return (true, Vec<SessionData>.new()) }
+    let bs = box.with { mut v => std.mem.replace(mut v, []) }
+    let ordered = reassemble_indexed(count, move bs)
+    let ok = true
+    let parsed: Vec<PiParsedFile> = Vec.with_capacity(ordered.len())
+    for r in move ordered {
+        let (fok, pf) = move r
+        if fok { parsed.push(pf) } else { ok = false }
+    }
+    (ok, merge_pi_parsed_files(move parsed))
+}
+
+priv fn apply_session_snapshot(
+    hit: bool,
+    walk_ok: bool,
+    move files: Vec<CachedFileKey>,
+    move merged: (bool, Vec<SessionData>),
+    mut snap: SessionSnapshot,
+    mut dirty: bool,
+) -> Option<Vec<SessionData>> {
+    if hit { return .None }
+    let (ok, records) = move merged
+    if walk_ok && ok {
+        snap = SessionSnapshot { deps: move files, sessions: move records }
+        dirty = true
+        return .None
+    }
+    if !snap.deps.is_empty() || !snap.sessions.is_empty() {
+        snap = SessionSnapshot {}
+        dirty = true
+    }
+    .Some(move records)
+}
+
+priv enum UnifiedJob {
+    Pi { slot: u64, path: str }
+    Omp { slot: u64, path: str }
+    Claude { slot: u64, path: str }
+    Agy { slot: u64, key: CachedFileKey }
+    Codex { slot: u64, path: str }
+}
+
+priv struct UnifiedWorkerBatch {
+    pub pi: Vec<(u64, (bool, PiParsedFile))> = []
+    pub omp: Vec<(u64, (bool, PiParsedFile))> = []
+    pub claude: Vec<(u64, (bool, ClaudeParsedFile))> = []
+    pub agy: Vec<(u64, (CachedFileKey, bool, Option<SessionData>))> = []
+    pub codex: Vec<(u64, (bool, Option<CodexTokenSplit>))> = []
+}
+
+priv struct CliFinalizeReq {
+    pub apath: str
+    pub run_start_ns: i64
+    pub tz_sig: str
+    pub today_day_num: i64
+    pub num_days: i64
+    pub harness_filter: str
+    pub group_mode: GroupMode
+}
+
+priv fn finalize_cli_complete(
+    home: str,
+    cpath: str,
+    save_cache: bool,
+    start_cutoff_day: i64,
+    pricing_sig: str,
+    req: CliFinalizeReq,
+    cache: CacheIndex,
+    agy: [SessionData],
+    agy_files: [CachedFileKey],
+    save_rollouts: [ActivityRolloutDep],
+) -> RangeData needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let save_cache_job = fork {
+            if save_cache {
+                save_cache_index(cpath, cache)
+            }
+        }
+        let activity = build_activity_index_from_6(
+            cache.pi.sessions.view_of(),
+            cache.codex.sessions.view_of(),
+            agy,
+            cache.claude.sessions.view_of(),
+            cache.omp.sessions.view_of(),
+            cache.opencode.sessions.view_of(),
+        )
+        let save_deps = ActivityDepsDigest {
+            pi: file_keys_digest(cache.pi.deps.view_of()),
+            omp: file_keys_digest(cache.omp.deps.view_of()),
+            claude: file_keys_digest(cache.claude.deps.view_of()),
+            agy: file_keys_digest(agy_files),
+            codex: file_keys_digest(cache.codex.deps.view_of()),
+            opencode: file_keys_digest(cache.opencode.deps.view_of()),
+        }
+        let built = scope {
+            let save_act_job = fork {
+                save_activity_snapshot_at(
+                    req.apath, start_cutoff_day, .Some(req.run_start_ns), .Some(home.clone()),
+                    req.tz_sig, pricing_sig, save_rollouts, activity, save_deps,
+                )
+            }
+            let rng = build_range_from_activity(
+                activity, req.today_day_num, req.num_days, req.harness_filter, req.group_mode,
+            )
+            std.tasks.Task.join_ok(move save_act_job)
+            move rng
+        }
+        std.tasks.Task.join_ok(move save_cache_job)
+        move built
+    }
+}
+
+priv struct UnifiedRefreshResult {
+    pub pi: Vec<SessionData> = []
+    pub omp: Vec<SessionData> = []
+    pub codex: Vec<SessionData> = []
+    pub agy: Vec<SessionData> = []
+    pub claude: Vec<SessionData> = []
+    pub opencode: Vec<SessionData> = []
+    pub cli_range: Option<RangeData> = .None
+}
+
+/// Resolve every missed harness in one unified largest-weighted-first `WeightedWorkQueue` across
+/// all OS workers (each owning one persistent `ScanScratch` + catalog-scoped `PricingMemo` and
+/// sharing one `LargeWfGate`), then merge all harnesses in parallel and overlap cache saves with
+/// activity indexing & range building.
+priv fn refresh_all_harnesses_unified(
+    home: str,
+    pdir: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    save_cache: bool,
+    cpath: str,
+    cli_req: Option<CliFinalizeReq>,
+    pi_ok: bool,
+    move pi_files: Vec<CachedFileKey>,
+    omp_ok: bool,
+    move omp_files: Vec<CachedFileKey>,
+    claude_ok: bool,
+    move claude_files: Vec<CachedFileKey>,
+    agy_walk_ok: bool,
+    move agy_files: Vec<CachedFileKey>,
+    codex_stat_ok_in: bool,
+    move codex_deps_in: Vec<CachedFileKey>,
+    oc_stat_ok: bool,
+    move oc_deps: Vec<CachedFileKey>,
+    move pre_codex: Option<PreloadedCodex>,
+    mut lazy_pricing: LazyPricing,
+    move cache: CacheIndex,
+) -> UnifiedRefreshResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let codex_stat_ok = codex_stat_ok_in
+    let codex_deps = move codex_deps_in
+
+    let pi_hit = pi_ok && file_keys_match(pi_files.view_of(), cache.pi.deps.view_of())
+        && (!pi_files.is_empty() || cache.pi.sessions.is_empty())
+    let omp_hit = omp_ok && file_keys_match(omp_files.view_of(), cache.omp.deps.view_of())
+        && (!omp_files.is_empty() || cache.omp.sessions.is_empty())
+    let claude_hit = claude_ok && file_keys_match(claude_files.view_of(), cache.claude.deps.view_of())
+        && (!claude_files.is_empty() || cache.claude.sessions.is_empty())
+    let agy_misses = collect_antigravity_misses(agy_files.view_of(), cache)
+    let oc_hit = oc_stat_ok
+        && (cache.opencode_cutoff is .Some(oc_d) && oc_d == start_cutoff_day)
+        && file_keys_match(oc_deps.view_of(), cache.opencode.deps.view_of())
+        && (!oc_deps.is_empty() || cache.opencode.sessions.is_empty())
+    let codex_hit = codex_stat_ok
+        && (cache.codex.cutoff is .Some(cx_d) && cx_d == start_cutoff_day)
+        && file_keys_match(codex_deps.view_of(), cache.codex.deps.view_of())
+        && codex_rollouts_match(home, cache.codex.rollouts.view_of())
+
+    let any_miss = !pi_hit || !omp_hit || !claude_hit || !agy_misses.is_empty() || !oc_hit || !codex_hit
+
+    let codex_db_ok = true
+    let codex_threads: Map<str, CodexThreadRec> = Map.new()
+    let codex_hist_ok = true
+    let codex_prompts: Map<str, Vec<i64>> = Map.new()
+    let codex_preps: Vec<CodexPrep> = []
+    let codex_scan_thread_idxs: Vec<u64> = []
+
+    if any_miss {
+        // Resolve pricing catalog while preparing Codex DB/history with strict pre+post watch checks (#45.1).
+        if !codex_hit {
+            if move pre_codex is .Some(pc) {
+                lazy_pricing.ensure_resolved_from_dir(pdir)
+                codex_db_ok = pc.db_ok
+                codex_threads = move pc.threads
+                codex_hist_ok = pc.hist_ok
+                codex_prompts = move pc.prompts
+                codex_stat_ok = codex_watch_consistent(
+                    pc.pre_stat_ok, pc.pre_deps.view_of(), pc.post_stat_ok, pc.post_deps.view_of(),
+                )
+                codex_deps = move pc.pre_deps
+            } else {
+                let ((dok, ths), (hok, prs)) = scope {
+                    let db_job = fork { read_codex_sqlite_threads(home) }
+                    let hist_job = fork { read_codex_history_prompts(home) }
+                    lazy_pricing.ensure_resolved_from_dir(pdir)
+                    (std.tasks.Task.join_ok(move db_job), std.tasks.Task.join_ok(move hist_job))
+                }
+                let (post_ok, post_deps) = stat_codex_watch(home)
+                codex_stat_ok = codex_watch_consistent(
+                    codex_stat_ok, codex_deps.view_of(), post_ok, post_deps.view_of(),
+                )
+                codex_db_ok = dok
+                codex_threads = move ths
+                codex_hist_ok = hok
+                codex_prompts = move prs
+            }
+
+            // Build prior split index and resolve all active rollout paths in parallel (~1.7ms)
+            // so Codex rollouts enter the unified queue with exact weighted file sizes.
+            let prior: Map<[u8], PriorSplit> = Map.with_capacity(cache.codex.rollouts.len())
+            for item in cache.codex.rollouts {
+                if item.file is .Some(fe) {
+                    let path: [u8] = fe.path
+                    prior.insert(path, PriorSplit { mtime_ns: fe.mtime_ns, size: fe.size, split: item.split })
+                }
+            }
+            let records = codex_threads.values_view()
+            let idxs: Vec<u64> = Vec.with_capacity(records.len)
+            for i in 0..records.len { idxs.push(i) }
+            codex_preps = std.tasks.par_map_dynamic(idxs.view_of(), 16u64) { i =>
+                let th = records[i]
+                let times = codex_prompts.get_view_str(th.id)
+                let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
+                if times is .None && ms_to_local_day_num(tz, end_ms) < start_cutoff_day {
+                    return CodexPrep.Skip
+                }
+                if th.tokens_used == 0 || th.rollout_path.is_empty() {
+                    return CodexPrep.Ready { rollout: .None }
+                }
+                let (rok, file_opt) = resolve_codex_rollout_file(home, th.rollout_path)
+                if !rok { return CodexPrep.Failed }
+                if file_opt is .Some(fe) {
+                    if prior.get_view(fe.path) is .Some(old)
+                        && old.mtime_ns == fe.mtime_ns && old.size == fe.size {
+                        return CodexPrep.Ready {
+                            rollout: .Some(CachedRollout {
+                                source: th.rollout_path.clone(),
+                                file: .Some(fe.clone()),
+                                split: old.split,
+                            }),
+                        }
+                    }
+                    return CodexPrep.NeedScan { source: th.rollout_path.clone(), file: move fe }
+                }
+                CodexPrep.Ready {
+                    rollout: .Some(CachedRollout {
+                        source: th.rollout_path.clone(),
+                        file: .None,
+                        split: .None,
+                    }),
+                }
+            }
+        } else {
+            lazy_pricing.ensure_resolved_from_dir(pdir)
+        }
+    }
+
+    let pricing = lazy_pricing.cat
+    let pricing_sig = lazy_pricing.sig.clone()
+
+    // Build unified job list + weights across all missed file-based harnesses.
+    let jobs: Vec<UnifiedJob> = []
+    let weights: Vec<u64> = []
+    let pi_count: u64 = if pi_hit { 0 } else { pi_files.len() }
+    let omp_count: u64 = if omp_hit { 0 } else { omp_files.len() }
+    let claude_count: u64 = if claude_hit { 0 } else { claude_files.len() }
+    let agy_miss_count: u64 = agy_misses.len()
+
+    for i in 0..pi_count {
+        let fe = pi_files[i]
+        jobs.push(UnifiedJob.Pi { slot: i, path: fe.path.clone() })
+        weights.push(weighted_job_cost(fe.size, fe.path.ends_with(".zst"), false))
+    }
+    for i in 0..omp_count {
+        let fe = omp_files[i]
+        jobs.push(UnifiedJob.Omp { slot: i, path: fe.path.clone() })
+        weights.push(weighted_job_cost(fe.size, fe.path.ends_with(".zst"), false))
+    }
+    for i in 0..claude_count {
+        let fe = claude_files[i]
+        jobs.push(UnifiedJob.Claude { slot: i, path: fe.path.clone() })
+        weights.push(weighted_job_cost(fe.size, fe.path.ends_with(".zst"), false))
+    }
+    for i in 0..agy_miss_count {
+        let fe = agy_misses[i]
+        jobs.push(UnifiedJob.Agy { slot: i, key: fe.clone() })
+        weights.push(weighted_job_cost(fe.size, fe.path.ends_with(".zst"), false))
+    }
+    for i in 0..codex_preps.len() {
+        if codex_preps[i] is .NeedScan { file, .. } {
+            let scan_slot = codex_scan_thread_idxs.len()
+            codex_scan_thread_idxs.push(i)
+            jobs.push(UnifiedJob.Codex { slot: scan_slot, path: file.path.clone() })
+            weights.push(weighted_job_cost(file.size, file.path.ends_with(".zst"), true))
+        }
+    }
+    let codex_scan_count = codex_scan_thread_idxs.len()
+
+    // Execute all file scans in ONE unified WeightedWorkQueue with shared LargeWfGate and
+    // per-worker catalog-scoped PricingMemo while overlapping OpenCode SQLite if missed.
+    let (worker_batches, oc_parsed_opt) = scope {
+        let oc_job = fork {
+            if oc_hit {
+                Option<(bool, Vec<SessionData>)>.None
+            } else {
+                Option<(bool, Vec<SessionData>)>.Some(parse_opencode_harness(home, tz, pricing, start_cutoff_day))
+            }
+        }
+        let batches: Vec<UnifiedWorkerBatch> = if !jobs.is_empty() {
+            let q = WeightedWorkQueue.new(jobs.len()) { j => weights[j] }
+            let large_wf_gate = LargeWfGate.default_pool()
+            std.tasks.run_workers(q.worker_count()) { _wid =>
+                let scratch = ScanScratch.new()
+                let memo = PricingMemo.new()
+                let batch = UnifiedWorkerBatch {}
+                while q.claim() is .Some(j) {
+                    match jobs[j] {
+                        .Pi { slot, path } => {
+                            let res = parse_pi_file_events_with_memo("pi", path, tz, pricing, mut scratch, mut memo)
+                            batch.pi.push((slot, move res))
+                        }
+                        .Omp { slot, path } => {
+                            let res = parse_pi_file_events_with_memo("omp", path, tz, pricing, mut scratch, mut memo)
+                            batch.omp.push((slot, move res))
+                        }
+                        .Claude { slot, path } => {
+                            let res = parse_claude_single_file_with_memo(path, tz, pricing, mut scratch, mut memo)
+                            batch.claude.push((slot, move res))
+                        }
+                        .Agy { slot, key } => {
+                            let (ok, res) = parse_antigravity_single_file_with_memo(key.path, tz, pricing, mut scratch, mut memo)
+                            batch.agy.push((slot, (key.clone(), ok, move res)))
+                        }
+                        .Codex { slot, path } => {
+                            let res = scan_codex_rollout_split_gated_with(path, mut scratch, large_wf_gate)
+                            batch.codex.push((slot, move res))
+                        }
+                    }
+                }
+                batch
+            }
+        } else {
+            []
+        }
+        let oc_res = std.tasks.Task.join_ok(move oc_job)
+        (move batches, move oc_res)
+    }
+
+    // Split per-worker batches by harness, then reassemble & merge ALL 5 harnesses in parallel
+    // (preserving exact discovery order and releasing intermediate buffers immediately).
+    let pi_batches: Vec<Vec<(u64, (bool, PiParsedFile))>> = Vec.with_capacity(worker_batches.len())
+    let omp_batches: Vec<Vec<(u64, (bool, PiParsedFile))>> = Vec.with_capacity(worker_batches.len())
+    let claude_batches: Vec<Vec<(u64, (bool, ClaudeParsedFile))>> = Vec.with_capacity(worker_batches.len())
+    let agy_batches: Vec<Vec<(u64, (CachedFileKey, bool, Option<SessionData>))>> = Vec.with_capacity(worker_batches.len())
+    let codex_batches: Vec<Vec<(u64, (bool, Option<CodexTokenSplit>))>> = Vec.with_capacity(worker_batches.len())
+    for wb in move worker_batches {
+        if !wb.pi.is_empty() { pi_batches.push(move wb.pi) }
+        if !wb.omp.is_empty() { omp_batches.push(move wb.omp) }
+        if !wb.claude.is_empty() { claude_batches.push(move wb.claude) }
+        if !wb.agy.is_empty() { agy_batches.push(move wb.agy) }
+        if !wb.codex.is_empty() { codex_batches.push(move wb.codex) }
+    }
+
+    let pi_box = std.sync.Mutex.new(move pi_batches)
+    let omp_box = std.sync.Mutex.new(move omp_batches)
+    let claude_box = std.sync.Mutex.new(move claude_batches)
+    let agy_box = std.sync.Mutex.new(move agy_batches)
+
+    let (pi_merged, omp_merged, claude_merged, agy_parsed_misses, codex_built) = scope {
+        let pi_job = fork { merge_pi_batches(pi_hit, pi_count, pi_box) }
+        let omp_job = fork { merge_pi_batches(omp_hit, omp_count, omp_box) }
+        let claude_job = fork {
+            if claude_hit {
+                (true, Vec<SessionData>.new())
+            } else {
+                let bs = claude_box.with { mut v => std.mem.replace(mut v, []) }
+                let ordered = reassemble_indexed(claude_count, move bs)
+                let ok = true
+                let parsed: Vec<ClaudeParsedFile> = Vec.with_capacity(ordered.len())
+                for r in move ordered {
+                    let (fok, pf) = move r
+                    if fok { parsed.push(pf) } else { ok = false }
+                }
+                (ok, merge_claude_parsed_files(move parsed))
+            }
+        }
+        let agy_job = fork {
+            if agy_miss_count == 0 {
+                Vec<(CachedFileKey, bool, Option<SessionData>)>.new()
+            } else {
+                let bs = agy_box.with { mut v => std.mem.replace(mut v, []) }
+                reassemble_indexed(agy_miss_count, move bs)
+            }
+        }
+
+        let cx_snap: Option<CodexSnapshot> = if codex_hit {
+            .None
+        } else {
+            let scanned = reassemble_indexed(codex_scan_count, move codex_batches)
+            let scan_by_thread: Vec<Option<(bool, Option<CodexTokenSplit>)>> = Vec.with_capacity(codex_preps.len())
+            for _ in 0..codex_preps.len() { scan_by_thread.push(.None) }
+            let si: u64 = 0
+            for res in move scanned {
+                let tidx = codex_scan_thread_idxs[si]
+                scan_by_thread[tidx] = .Some(move res)
+                si += 1
+            }
+
+            let records = codex_threads.values_view()
+            let complete_cx = codex_stat_ok && codex_db_ok && codex_hist_ok
+            let sessions_cx: Vec<SessionData> = Vec.with_capacity(records.len)
+            let rollouts_cx: Vec<CachedRollout> = Vec.with_capacity(records.len)
+            let memo = PricingMemo.new()
+            let idx_p: u64 = 0
+            for prep in move codex_preps {
+                let th = records[idx_p]
+                let times = codex_prompts.get_view_str(th.id)
+                let scan_slot = std.mem.replace(mut scan_by_thread[idx_p], .None)
+                idx_p += 1
+                match move prep {
+                    .Skip => {}
+                    .Failed => {
+                        complete_cx = false
+                        sessions_cx.push(build_codex_session_memo(th, times, .None, tz, pricing, mut memo))
+                    }
+                    .Ready { rollout } => {
+                        let split: Option<CodexTokenSplit> = match rollout { .Some(r) => r.split, .None => .None }
+                        if move rollout is .Some(r) { rollouts_cx.push(r) }
+                        sessions_cx.push(build_codex_session_memo(th, times, split, tz, pricing, mut memo))
+                    }
+                    .NeedScan { source, file } => {
+                        let split: Option<CodexTokenSplit> = .None
+                        let read_ok = false
+                        if move scan_slot is .Some((rok, sp)) {
+                            read_ok = rok
+                            split = sp
+                        }
+                        if read_ok {
+                            rollouts_cx.push(CachedRollout {
+                                source: move source,
+                                file: .Some(move file),
+                                split,
+                            })
+                        } else {
+                            complete_cx = false
+                        }
+                        sessions_cx.push(build_codex_session_memo(th, times, split, tz, pricing, mut memo))
+                    }
+                }
+            }
+            .Some(CodexSnapshot {
+                cutoff: if complete_cx { .Some(start_cutoff_day) } else { .None },
+                deps: if complete_cx { codex_deps.clone() } else { [] },
+                rollouts: move rollouts_cx,
+                sessions: move sessions_cx,
+            })
+        }
+
+        let pi_m = std.tasks.Task.join_ok(move pi_job)
+        let omp_m = std.tasks.Task.join_ok(move omp_job)
+        let claude_m = std.tasks.Task.join_ok(move claude_job)
+        let agy_m = std.tasks.Task.join_ok(move agy_job)
+        (move pi_m, move omp_m, move claude_m, move agy_m, move cx_snap)
+    }
+    let _ = std.sync.Mutex.into_inner(move pi_box)
+    let _ = std.sync.Mutex.into_inner(move omp_box)
+    let _ = std.sync.Mutex.into_inner(move claude_box)
+    let _ = std.sync.Mutex.into_inner(move agy_box)
+
+    // Apply merged snapshots into cache with strict completeness tracking.
+    let partial_pi = apply_session_snapshot(pi_hit, pi_ok, move pi_files, move pi_merged, mut cache.pi, mut cache.dirty)
+    let partial_omp = apply_session_snapshot(omp_hit, omp_ok, move omp_files, move omp_merged, mut cache.omp, mut cache.dirty)
+    let partial_claude = apply_session_snapshot(claude_hit, claude_ok, move claude_files, move claude_merged, mut cache.claude, mut cache.dirty)
+
+    let (agy_ok, agy) = apply_antigravity_misses(agy_walk_ok, agy_files.view_of(), move agy_parsed_misses, mut cache)
+
+    let partial_oc: Option<Vec<SessionData>> = match move oc_parsed_opt {
+        .None => .None
+        .Some((ok, records)) => apply_opencode_refresh(
+            oc_stat_ok, move oc_deps, ok, move records, start_cutoff_day, mut cache,
+        )
+    }
+
+    if move codex_built is .Some(snap) {
+        cache.codex = move snap
+        cache.dirty = true
+    }
+
+    let partial_codex: Option<Vec<SessionData>> = if cache.codex.cutoff is .None {
+        .Some(std.mem.replace(mut cache.codex.sessions, []))
+    } else { .None }
+
+    let pricing_valid = lazy_pricing.complete && pricing_sig == cache.pricing_sig
+    let all_complete = pricing_valid
+        && pi_ok && partial_pi is .None
+        && omp_ok && partial_omp is .None
+        && claude_ok && partial_claude is .None
+        && agy_ok
+        && oc_stat_ok && partial_oc is .None
+        && (cache.opencode_cutoff is .Some(oc_day) && oc_day == start_cutoff_day)
+        && !(cache.opencode.deps.is_empty() && !cache.opencode.sessions.is_empty())
+        && codex_stat_ok && (cache.codex.cutoff is .Some(cx_day) && cx_day == start_cutoff_day)
+
+    // CLI fast-finalize path: pack rollouts before saving either cache, then overlap
+    // `save_cache_index` with `build_activity_index_from_6`, `save_activity_snapshot_at`,
+    // and `build_range_from_activity` using read-only views (zero SessionData cloning).
+    if cli_req is .Some(req) {
+        let save_rollouts: Vec<ActivityRolloutDep> = if all_complete {
+            let rv: Vec<ActivityRolloutDep> = Vec.with_capacity(cache.codex.rollouts.len())
+            for r in cache.codex.rollouts {
+                match pack_activity_rollout_dep(home, r) {
+                    .Some(dep) => rv.push(dep)
+                    .None => { all_complete = false; break }
+                }
+            }
+            move rv
+        } else {
+            []
+        }
+
+        if all_complete {
+            let range = finalize_cli_complete(
+                home, cpath, save_cache, start_cutoff_day, pricing_sig, req,
+                cache, agy.view_of(), agy_files.view_of(), save_rollouts.view_of(),
+            )
+            return UnifiedRefreshResult { cli_range: .Some(move range) }
+        }
+
+        let pi_s = partial_pi.unwrap_or(move cache.pi.sessions)
+        let codex_s = partial_codex.unwrap_or(move cache.codex.sessions)
+        let claude_s = partial_claude.unwrap_or(move cache.claude.sessions)
+        let omp_s = partial_omp.unwrap_or(move cache.omp.sessions)
+        let oc_s = partial_oc.unwrap_or(move cache.opencode.sessions)
+        let activity = build_activity_index_from_6(
+            pi_s.view_of(), codex_s.view_of(), agy.view_of(), claude_s.view_of(), omp_s.view_of(), oc_s.view_of(),
+        )
+        let range = build_range_from_activity(
+            activity, req.today_day_num, req.num_days, req.harness_filter, req.group_mode,
+        )
+        return UnifiedRefreshResult { cli_range: .Some(move range) }
+    }
+
+    if save_cache && all_complete {
+        save_cache_index(cpath, cache)
+    }
+
+    let pi = partial_pi.unwrap_or(move cache.pi.sessions)
+    let codex = partial_codex.unwrap_or(move cache.codex.sessions)
+    let claude = partial_claude.unwrap_or(move cache.claude.sessions)
+    let omp = partial_omp.unwrap_or(move cache.omp.sessions)
+    let opencode = partial_oc.unwrap_or(move cache.opencode.sessions)
+
+    UnifiedRefreshResult {
+        pi: move pi,
+        omp: move omp,
+        codex: move codex,
+        agy: move agy,
+        claude: move claude,
+        opencode: move opencode,
+        cli_range: .None,
+    }
+}
+
+priv fn run_full_discovery_and_refresh(
+    home: str,
+    pdir: str,
+    cpath: str,
+    tz: time.TimeZone,
+    tz_sig: str,
+    start_cutoff_day: i64,
+    run_start_ns: i64,
+    save_cache: bool,
+    cli_req: Option<CliFinalizeReq>,
+    move pre_pricing_and_dbs: Option<(LazyPricing, (bool, Vec<CachedFileKey>), (bool, Vec<CachedFileKey>))>,
+) -> UnifiedRefreshResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let traces = std.path.join(home, "traces")
+    let pi_roots: [str; 2] = ["${home}/.pi/agent/sessions", "${traces}/pi/sessions"]
+    let omp_roots: [str; 2] = ["${home}/.omp/agent/sessions", "${traces}/omp/sessions"]
+    let claude_roots: [str; 2] = ["${home}/.claude/projects", "${traces}/claude/projects"]
+    let pi_dir_cache: Option<str> = if save_cache { .Some(dir_cache_path(home, "pi")) } else { .None }
+    let omp_dir_cache: Option<str> = if save_cache { .Some(dir_cache_path(home, "omp")) } else { .None }
+    let claude_dir_cache: Option<str> = if save_cache { .Some(dir_cache_path(home, "claude")) } else { .None }
+    let agy_dir_cache: Option<str> = if save_cache { .Some(dir_cache_path(home, "agy")) } else { .None }
+    let pricing_cpath: Option<str> = if save_cache { .Some(pricing_cache_path(home)) } else { .None }
+    let has_pre = pre_pricing_and_dbs is .Some(_)
+
+    let (pi_disc, omp_disc, claude_disc, agy_disc, forked_lp, forked_dbs, loaded_cache, pre_codex) = scope {
+        let pi_walk = fork { discover_sessions_cached(pi_roots, tz, start_cutoff_day, run_start_ns, pi_dir_cache) }
+        let omp_walk = fork { discover_sessions_cached(omp_roots, tz, start_cutoff_day, run_start_ns, omp_dir_cache) }
+        let claude_walk = fork { discover_sessions_cached(claude_roots, tz, start_cutoff_day, run_start_ns, claude_dir_cache) }
+        let agy_walk = fork { collect_antigravity_transcripts_cached(home, tz, start_cutoff_day, run_start_ns, agy_dir_cache) }
+        let pricing_job = fork {
+            if has_pre { Option<LazyPricing>.None } else { Option<LazyPricing>.Some(load_pricing_lazy_from_dir(pdir, pricing_cpath)) }
+        }
+        let db_stat = fork {
+            if has_pre {
+                Option<((bool, Vec<CachedFileKey>), (bool, Vec<CachedFileKey>))>.None
+            } else {
+                Option<((bool, Vec<CachedFileKey>), (bool, Vec<CachedFileKey>))>.Some((stat_codex_watch(home), stat_opencode_watch(home)))
+            }
+        }
+        let lc: Option<CacheIndex> = if save_cache { load_cache_index_for_tz(cpath, tz_sig) } else { .None }
+        let pre_cx: Option<PreloadedCodex> = if lc is .None { .Some(preload_codex_inputs(home)) } else { .None }
+
+        let pi_d = std.tasks.Task.join_ok(move pi_walk)
+        let omp_d = std.tasks.Task.join_ok(move omp_walk)
+        let claude_d = std.tasks.Task.join_ok(move claude_walk)
+        let agy_d = std.tasks.Task.join_ok(move agy_walk)
+        let lp_f = std.tasks.Task.join_ok(move pricing_job)
+        let db_f = std.tasks.Task.join_ok(move db_stat)
+        (move pi_d, move omp_d, move claude_d, move agy_d, move lp_f, move db_f, move lc, move pre_cx)
+    }
+
+    let (lazy_pricing, codex_disc, oc_disc) = match move pre_pricing_and_dbs {
+        .Some(pre) => move pre
+        .None => {
+            let .Some(lp) = move forked_lp else {
+                return UnifiedRefreshResult {}
+            }
+            let .Some((cx_d, oc_d)) = move forked_dbs else {
+                return UnifiedRefreshResult {}
+            }
+            (move lp, move cx_d, move oc_d)
+        }
+    }
+
+    let pricing_sig = lazy_pricing.sig.clone()
+    let cache = match move loaded_cache {
+        .Some(c) if c.pricing_sig == pricing_sig => move c
+        _ => empty_cache_index(tz_sig, pricing_sig)
+    }
+    let (pi_ok, pi_files) = move pi_disc
+    let (omp_ok, omp_files) = move omp_disc
+    let (claude_ok, claude_files) = move claude_disc
+    let (agy_walk_ok, agy_files) = move agy_disc
+    let (codex_stat_ok, codex_deps) = move codex_disc
+    let (oc_stat_ok, oc_deps) = move oc_disc
+
+    refresh_all_harnesses_unified(
+        home, pdir, tz, start_cutoff_day, save_cache, cpath, cli_req,
+        pi_ok, move pi_files, omp_ok, move omp_files, claude_ok, move claude_files,
+        agy_walk_ok, move agy_files, codex_stat_ok, move codex_deps, oc_stat_ok, move oc_deps,
+        move pre_codex, mut lazy_pricing, move cache,
+    )
 }
 
 pub fn load_all_sessions(
@@ -444,53 +937,177 @@ pub fn load_all_sessions(
     let tz = loaded_tz.tz
     let today_day_num = timestamp_to_local_day_num(tz, now_ts)
     let start_cutoff_day = today_day_num - (MAX_RANGE_DAYS - 1)
-    let pricing = load_pricing_catalog(home)
-
-    let tz_sig = loaded_tz.sig
-    let pricing_sig = pricing_catalog_fingerprint(pricing)
-    let cpath = cache_file_path(home)
-    let cache = if no_cache {
-        empty_cache_index(tz_sig, pricing_sig)
-    } else {
-        load_cache_index(cpath, tz_sig, pricing_sig)
-    }
-
     if sessions_dir_override is .Some(dir) {
         let roots: [str; 1] = [dir.clone()]
-        let pi = load_pi_family_cached("pi", roots, tz, pricing, start_cutoff_day, false, mut cache)
+        let (_, files) = discover_sessions_cached(roots, tz, start_cutoff_day, now_ts.ns, .None)
+        let pricing = load_pricing_catalog(home)
+        let (_, pi) = parse_pi_files("pi", files.view_of(), tz, pricing)
         return LoadedDataset { today_day_num, sessions: move pi }
     }
 
-    let traces = std.path.join(home, "traces")
-    let pi_roots: [str; 2] = [
-        "${home}/.pi/agent/sessions",
-        "${traces}/pi/sessions",
-    ]
-    let omp_roots: [str; 2] = [
-        "${home}/.omp/agent/sessions",
-        "${traces}/omp/sessions",
-    ]
-
-    let pi = load_pi_family_cached("pi", pi_roots, tz, pricing, start_cutoff_day, true, mut cache)
-    let omp = load_pi_family_cached("omp", omp_roots, tz, pricing, start_cutoff_day, true, mut cache)
-    let codex = load_codex_cached(home, tz, pricing, start_cutoff_day, mut cache)
-    let agy = load_antigravity_cached(home, tz, pricing, start_cutoff_day, mut cache)
-    let claude = load_claude_cached(home, tz, pricing, start_cutoff_day, mut cache)
-    let opencode = load_opencode_cached(home, tz, pricing, start_cutoff_day, mut cache)
-
-    if !no_cache {
-        save_cache_index(cpath, cache)
-    }
+    let res = run_full_discovery_and_refresh(
+        home, pricing_data_dir(home), cache_file_path(home), tz, loaded_tz.sig,
+        start_cutoff_day, now_ts.ns, !no_cache, .None, .None,
+    )
 
     let all: Vec<SessionData> = Vec.with_capacity(
-        pi.len() + codex.len() + agy.len() + claude.len() + omp.len() + opencode.len(),
+        res.pi.len() + res.codex.len() + res.agy.len() + res.claude.len() + res.omp.len() + res.opencode.len(),
     )
-    for i in 0..pi.len() { all.push(pi[i].clone()) }
-    for i in 0..codex.len() { all.push(codex[i].clone()) }
-    for i in 0..agy.len() { all.push(agy[i].clone()) }
-    for i in 0..claude.len() { all.push(claude[i].clone()) }
-    for i in 0..omp.len() { all.push(omp[i].clone()) }
-    for i in 0..opencode.len() { all.push(opencode[i].clone()) }
+    for session in move res.pi { all.push(session) }
+    for session in move res.codex { all.push(session) }
+    for session in move res.agy { all.push(session) }
+    for session in move res.claude { all.push(session) }
+    for session in move res.omp { all.push(session) }
+    for session in move res.opencode { all.push(session) }
 
     LoadedDataset { today_day_num, sessions: move all }
+}
+
+priv fn pack_activity_rollout_dep(home: str, r: CachedRollout) -> Option<ActivityRolloutDep> {
+    match r.file {
+        .None => .Some(ActivityRolloutDep { source: r.source.clone(), kind: ROLLOUT_NONE, mtime_ns: 0, size: 0 })
+        .Some(fe) => {
+            if fe.path == r.source {
+                .Some(ActivityRolloutDep { source: r.source.clone(), kind: ROLLOUT_LIVE, mtime_ns: fe.mtime_ns, size: fe.size })
+            } else if fe.path == "${r.source}.zst" {
+                .Some(ActivityRolloutDep { source: r.source.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: fe.mtime_ns, size: fe.size })
+            } else if fe.path == "${home}/traces/codex/sessions/${path_basename(r.source)}.zst" {
+                .Some(ActivityRolloutDep { source: r.source.clone(), kind: ROLLOUT_TRACES_ZST, mtime_ns: fe.mtime_ns, size: fe.size })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Fast-path CLI loader:
+/// 1. Captures `run_start_ns` and reads/verifies `activity-v1.bin` on the main thread at `t=0`
+///    (before spawning worker fan-out, eliminating preemption gaps and bounding rollout dir stamps).
+/// 2. When `activity-v1.bin` is valid, runs zero-path-allocation digest walks (`*-dirs-v1.bin` v3)
+///    concurrently with `prepare_checked_activity`, pricing hash, and DB/WAL watch stats.
+/// 3. On any miss (or absent `activity-v1.bin`), overlaps full walks, `cache-v1.bin` load, and
+///    pre+post watch-checked Codex DB/history preloads, then runs the unified `WeightedWorkQueue`,
+///    parallel 5-harness merge, and overlapped cache/activity/range finalization.
+pub fn load_cli_range(
+    sessions_dir_override: Option<str>,
+    no_cache: bool,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> RangeData needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if sessions_dir_override is .Some(_) || no_cache {
+        let ds = load_all_sessions(sessions_dir_override, no_cache)
+        return build_range(ds.sessions.view_of(), ds.today_day_num, num_days, harness_filter, group_mode)
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let now_ts = std.sys.Clock.wall()
+    let run_start_ns = now_ts.ns
+    let loaded_tz = load_local_tz_with_sig(run_start_ns / 1_000_000_000)
+    let tz = loaded_tz.tz
+    let today_day_num = timestamp_to_local_day_num(tz, now_ts)
+    let start_cutoff_day = today_day_num - (MAX_RANGE_DAYS - 1)
+
+    let traces = std.path.join(home, "traces")
+    let pi_roots: [str; 2] = ["${home}/.pi/agent/sessions", "${traces}/pi/sessions"]
+    let omp_roots: [str; 2] = ["${home}/.omp/agent/sessions", "${traces}/omp/sessions"]
+    let claude_roots: [str; 2] = ["${home}/.claude/projects", "${traces}/claude/projects"]
+
+    let pi_dir_cache: Option<str> = .Some(dir_cache_path(home, "pi"))
+    let omp_dir_cache: Option<str> = .Some(dir_cache_path(home, "omp"))
+    let claude_dir_cache: Option<str> = .Some(dir_cache_path(home, "claude"))
+    let agy_dir_cache: Option<str> = .Some(dir_cache_path(home, "agy"))
+    let pricing_cpath: Option<str> = .Some(pricing_cache_path(home))
+    let pdir = pricing_data_dir(home)
+    let cpath = cache_file_path(home)
+    let apath = activity_cache_path(home)
+
+    // Read & checksum-verify `activity-v1.bin` on the main thread at t=0 before spawning workers.
+    let checked_act = read_activity_file_checked(apath, loaded_tz.sig, start_cutoff_day)
+
+    let cli_req = CliFinalizeReq {
+        apath: apath.clone(),
+        run_start_ns,
+        tz_sig: loaded_tz.sig.clone(),
+        today_day_num,
+        num_days,
+        harness_filter: harness_filter.clone(),
+        group_mode,
+    }
+
+    let pre_pricing_and_dbs: Option<(LazyPricing, (bool, Vec<CachedFileKey>), (bool, Vec<CachedFileKey>))> = .None
+
+    if move checked_act is .Some(checked) {
+        // Warm-candidate fast path: zero CachedFileKey.path allocations on v3 dir-cache hits!
+        let (
+            prepared,
+            pi_dig_opt,
+            omp_dig_opt,
+            claude_dig_opt,
+            agy_dig_opt,
+            lazy_pricing,
+            codex_disc,
+            oc_disc,
+        ) = scope {
+            let prep_job = fork {
+                prepare_checked_activity(checked, home, today_day_num, num_days, harness_filter, group_mode)
+            }
+            let pi_walk = fork {
+                discover_sessions_cached_digest(pi_roots, tz, start_cutoff_day, pi_dir_cache)
+            }
+            let omp_walk = fork {
+                discover_sessions_cached_digest(omp_roots, tz, start_cutoff_day, omp_dir_cache)
+            }
+            let claude_walk = fork {
+                discover_sessions_cached_digest(claude_roots, tz, start_cutoff_day, claude_dir_cache)
+            }
+            let agy_walk = fork {
+                collect_antigravity_cached_digest(home, tz, start_cutoff_day, agy_dir_cache)
+            }
+            let pricing_job = fork { load_pricing_lazy_from_dir(pdir, pricing_cpath) }
+            let db_stat = fork {
+                let (cx_ok, cx_deps) = stat_codex_watch(home)
+                let cx_dig = file_keys_digest(cx_deps.view_of())
+                let (oc_ok, oc_deps) = stat_opencode_watch(home)
+                let oc_dig = file_keys_digest(oc_deps.view_of())
+                ((cx_ok, move cx_deps, cx_dig), (oc_ok, move oc_deps, oc_dig))
+            }
+
+            let prep = std.tasks.Task.join_ok(move prep_job)
+            let pi_d = std.tasks.Task.join_ok(move pi_walk)
+            let omp_d = std.tasks.Task.join_ok(move omp_walk)
+            let claude_d = std.tasks.Task.join_ok(move claude_walk)
+            let agy_d = std.tasks.Task.join_ok(move agy_walk)
+            let lp = std.tasks.Task.join_ok(move pricing_job)
+            let (cx_d, oc_d) = std.tasks.Task.join_ok(move db_stat)
+            (move prep, pi_d, omp_d, claude_d, agy_d, move lp, move cx_d, move oc_d)
+        }
+
+        let (codex_stat_ok, codex_deps, codex_dig) = move codex_disc
+        let (oc_stat_ok, oc_deps, oc_dig) = move oc_disc
+
+        // Publish speculative RangeData ONLY after every validation check passes.
+        if move prepared is .Some(snap) {
+            if lazy_pricing.complete
+                && snap.pricing_sig == lazy_pricing.sig
+                && pi_dig_opt is .Some((true, pi_dig)) && pi_dig == snap.deps.pi
+                && omp_dig_opt is .Some((true, omp_dig)) && omp_dig == snap.deps.omp
+                && claude_dig_opt is .Some((true, claude_dig)) && claude_dig == snap.deps.claude
+                && agy_dig_opt is .Some((true, agy_dig)) && agy_dig == snap.deps.agy
+                && codex_stat_ok && codex_dig == snap.deps.codex
+                && oc_stat_ok && oc_dig == snap.deps.opencode {
+                return move snap.range
+            }
+        }
+        pre_pricing_and_dbs = .Some((move lazy_pricing, (codex_stat_ok, move codex_deps), (oc_stat_ok, move oc_deps)))
+    }
+
+    let res = run_full_discovery_and_refresh(
+        home, pdir, cpath, tz, loaded_tz.sig, start_cutoff_day, run_start_ns, true,
+        .Some(cli_req), move pre_pricing_and_dbs,
+    )
+    let .Some(range) = move res.cli_range else {
+        return build_range([], today_day_num, num_days, harness_filter, group_mode)
+    }
+    move range
 }

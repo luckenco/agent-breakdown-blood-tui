@@ -1,6 +1,5 @@
 namespace agent_breakdown_blood_tui
 
-@derive(std.Json)
 pub struct CodexThreadRec {
     pub id: str
     pub created_ms: i64
@@ -10,10 +9,10 @@ pub struct CodexThreadRec {
     pub rollout_path: str
 }
 
-@derive(Copy, std.Json)
+@derive(Copy, bind.Pack)
 pub struct CodexTokenSplit {
     pub total_tokens: u64
-    pub uncached: i64   // -1 means rollout scanned but no token_count found
+    pub uncached: i64
     pub cached: u64
     pub cache_write: u64
     pub output: u64
@@ -129,6 +128,31 @@ priv struct CodexPromptRec {
     ms: i64
 }
 
+priv fn parse_codex_prompt(line: [u8]) -> Option<CodexPromptRec> {
+    let sid_opt: Option<str> = .None
+    let ts_opt: Option<f64> = .None
+    let valid = visit_json_fields(std.json.Cursor.new(line)) { f =>
+        if json_key_eq(f.key_raw, "session_id") {
+            sid_opt = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "ts") {
+            let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if tk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                if std.f64.is_finite(v) { ts_opt = .Some(v) }
+            }
+        }
+    }
+    if !valid { return .None }
+    let .Some(sid) = sid_opt else { return .None }
+    let .Some(ts_f) = ts_opt else { return .None }
+    let ts_bits = if ts_f == 0.0 { 0u64 } else { std.f64.to_bits(ts_f) }
+    let dedup_key = "${sid}:${ts_bits}"
+    let ms_f = if ts_f > 1e12 { ts_f } else { ts_f * 1000.0 }
+    if !std.f64.is_finite(ms_f) || ms_f < -8_000_000_000_000.0 || ms_f > 8_000_000_000_000.0 { return .None }
+    let ms = std.f64.trunc(ms_f).to_i64()
+    .Some(CodexPromptRec { dedup_key, sid, ms })
+}
+
 pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs { std.sys.Fs } {
     let traces = std.path.join(home, "traces")
     let paths: [str; 3] = [
@@ -150,29 +174,7 @@ pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs
         if !ex { continue }
         let file_prompts: Vec<CodexPromptRec> = []
         let ok = for_each_line_file(hp) { line =>
-            let .Some(obj) = parse_strict_json_object(line) else { return }
-            let sid_opt: Option<str> = .None
-            let ts_opt: Option<f64> = .None
-            let cur = obj
-            while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
-                if json_key_eq(f.key_raw, "session_id") {
-                    sid_opt = cursor_opt_str(f.value)
-                } else if json_key_eq(f.key_raw, "ts") {
-                    let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-                    if tk is .Number {
-                        let v = f.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
-                        if std.f64.is_finite(v) { ts_opt = .Some(v) }
-                    }
-                }
-            }
-            let .Some(sid) = sid_opt else { return }
-            let .Some(ts_f) = ts_opt else { return }
-            let ts_bits = if ts_f == 0.0 { 0u64 } else { std.f64.to_bits(ts_f) }
-            let dedup_key = "${sid}:${ts_bits}"
-            let ms_f = if ts_f > 1e12 { ts_f } else { ts_f * 1000.0 }
-            if !std.f64.is_finite(ms_f) || ms_f < -8_000_000_000_000.0 || ms_f > 8_000_000_000_000.0 { return }
-            let ms = std.f64.trunc(ms_f).to_i64()
-            file_prompts.push(CodexPromptRec { dedup_key, sid, ms })
+            if parse_codex_prompt(line) is .Some(prompt) { file_prompts.push(prompt) }
         }
         if !ok {
             all_ok = false
@@ -188,29 +190,236 @@ pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs
     (all_ok, move prompts_by_session)
 }
 
-pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> (bool, Option<str>) needs { std.sys.Fs } {
-    if rollout_path.is_empty() { return (true, .None) }
-    let (ok1, ex1) = fs_exists_checked(rollout_path)
-    if !ok1 { return (false, .None) }
-    if ex1 { return (true, .Some(rollout_path.clone())) }
-    let zst = "${rollout_path}.zst"
-    let (ok2, ex2) = fs_exists_checked(zst)
-    if !ok2 { return (false, .None) }
-    if ex2 { return (true, .Some(zst)) }
+/// Return the winning candidate's actual stat, falling through only on genuine absence.
+pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> (bool, Option<CachedFileKey>) needs { std.sys.Fs } {
+    let (ok, plain) = stat_file_key(rollout_path)
+    if !ok || plain is .Some(_) { return (ok, move plain) }
+    let (zst_ok, zst) = stat_file_key("${rollout_path}.zst")
+    if !zst_ok || zst is .Some(_) { return (zst_ok, move zst) }
     let base = path_basename(rollout_path)
-    let trace_zst = "${home}/traces/codex/sessions/${base}.zst"
-    let (ok3, ex3) = fs_exists_checked(trace_zst)
-    if !ok3 { return (false, .None) }
-    if ex3 { return (true, .Some(trace_zst)) }
-    (true, .None)
+    stat_file_key("${home}/traces/codex/sessions/${base}.zst")
+}
+
+priv fn may_have_token_usage(line: [u8]) -> bool {
+    if std.bytes.find(line, 0, line.len, "\"total_token_usage\"") != line.len { return true }
+    // Every escaped character in this key is '_' or lowercase ASCII (\u005F..\u007A).
+    // Don't send unrelated escapes such as terminal colors (\u001b) through the JSON parser.
+    let pos: u64 = 0
+    while pos < line.len {
+        let esc = std.bytes.find(line, pos, line.len, "\\u00")
+        if line.len - esc < 6 { return false }
+        let h = line[esc + 4]
+        if h >= '5' && h <= '7' { return true }
+        pos = esc + 4
+    }
+    false
 }
 
 priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {
-    if line.len == 0 { return }
-    // Fast byte pre-filter: skip 99% of rollout lines before touching JSON parser;
-    // bypass pre-filter if line contains `\u` unicode escape so escaped JSON keys are never missed.
-    if !bytes_contains_str(line, "\"total_token_usage\"") && !bytes_contains_str(line, "\\u") { return }
-    let .Some(obj) = parse_strict_json_object(line) else { return }
+    if !may_have_token_usage(line) { return }
+    with_strict_json_object(line) { obj => scan_codex_object_into(obj, mut latest) }
+}
+
+priv fn scan_codex_interior_lines_strict(
+    mid: [u8],
+    mut had_oversized: bool,
+    mut latest: Option<CodexTokenSplit>,
+) {
+    let start: u64 = 0
+    while start < mid.len {
+        let end = std.bytes.find_byte(mid, start, mid.len, '\n')
+        let seg = mid[start..end]
+        if seg.len > MAX_LINE_BYTES {
+            had_oversized = true
+        } else {
+            let trimmed = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
+            if trimmed > 0 { scan_codex_line_into(seg[..trimmed], mut latest) }
+        }
+        if end >= mid.len { break }
+        start = end + 1
+    }
+}
+
+@inline
+priv fn codex_hit_at(buf: [u8], p: u64, end_pos: u64) -> Option<u64> {
+    // Check \u00[5-7] escape (ignores terminal colors like \u001b).
+    if buf[p] == '\\' && p + 6 <= end_pos
+        && buf[p + 1] == 'u' && buf[p + 2] == '0' && buf[p + 3] == '0'
+        && buf[p + 4] >= '5' && buf[p + 4] <= '7' {
+        return .Some(p)
+    }
+    // Check "\"total_token_usage\"" centered at byte 6 ('_') and byte 12 ('_').
+    if buf[p] == '_' && p >= 6 && p + 13 <= end_pos && buf[p + 6] == '_' {
+        let start = p - 6
+        if std.bytes.eq(buf[start..start + 19], "\"total_token_usage\"") {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+/// Fused 1-pass reverse `std.simd.u8x32` scanner for `"\"total_token_usage\""` (`_token_` pair
+/// `(v0 == '_' & v6 == '_')`) and `\u00[5-7]` (`(v0 == '\\' & v1 == 'u')`). Avoids stopping on
+/// ubiquitous `"` and `\n`/`\"` bytes; strictly O(n) worst case with safe `<38B` scalar handling.
+@overflow(wrap)
+priv fn rfind_codex_hit_simd(buf: [u8], end_pos: u64) -> Option<u64> {
+    if end_pos < 6 { return .None }
+    let last_p = end_pos - 6
+    if codex_hit_at(buf, last_p, end_pos) is .Some(hit) { return .Some(hit) }
+
+    let v_us = std.simd.u8x32.splat('_')
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_u = std.simd.u8x32.splat('u')
+
+    // Invariant: for every b with b + 32 <= cur <= end_pos - 6, b + 38 <= end_pos <= buf.len.
+    let cur = last_p
+    while cur >= 32 {
+        let b = cur - 32
+        let v0 = std.simd.u8x32.load(buf, b)
+        let v1 = std.simd.u8x32.load(buf, b + 1)
+        let v6 = std.simd.u8x32.load(buf, b + 6)
+        let m = (((v0 == v_us) & (v6 == v_us)) | ((v0 == v_bs) & (v1 == v_u))).bitmask()
+        if m != 0u32 {
+            // Walk matching lanes MSB -> LSB so the rightmost true hit always wins first.
+            let rem = m
+            while rem != 0u32 {
+                let lane = 31u64 - rem.leading_zeros().to_u64()
+                if codex_hit_at(buf, b + lane, end_pos) is .Some(hit) { return .Some(hit) }
+                rem &= ~(1u32 << lane.to_u32())
+            }
+        }
+        cur = b
+    }
+    while cur > 0 {
+        cur -= 1
+        if codex_hit_at(buf, cur, end_pos) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+/// Scan complete interior lines `[first_nl + 1 .. last_nl)` backwards from `mid.len` using a
+/// single fused `u8x32` pass so the last valid `total_token_usage` line wins immediately without
+/// parsing earlier hits in the same chunk. Always steps `end_pos = line_start - 1` on failed lines
+/// for strict O(n) worst case; `mid.len <= MAX_LINE_BYTES` guarantees no interior oversized line.
+priv fn scan_codex_interior_chunk(
+    mid: [u8],
+    mut had_oversized: bool,
+    mut latest: Option<CodexTokenSplit>,
+) {
+    if mid.len > MAX_LINE_BYTES {
+        scan_codex_interior_lines_strict(mid, mut had_oversized, mut latest)
+        return
+    }
+    let end_pos: u64 = mid.len
+    while end_pos > 0 {
+        let .Some(hit) = rfind_codex_hit_simd(mid, end_pos) else { break }
+        let line_start: u64 = match std.bytes.rfind_byte(mid[0..hit], '\n') {
+            .Some(nl) => nl + 1
+            .None => 0
+        }
+        let line_end: u64 = std.bytes.find_byte(mid, hit, end_pos, '\n')
+        let trimmed_end: u64 = if line_end > line_start && mid[line_end - 1] == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        if trimmed_end > line_start {
+            let found: Option<CodexTokenSplit> = .None
+            with_strict_json_object(mid[line_start..trimmed_end]) { obj =>
+                scan_codex_object_into(obj, mut found)
+            }
+            if found is .Some(sp) {
+                latest = .Some(sp)
+                return
+            }
+        }
+        end_pos = if line_start > 0 { line_start - 1 } else { 0 }
+    }
+}
+
+/// Chunk-level streaming Codex scanner state (handles arbitrary chunk splits, multi-block carry,
+/// split `\u00` escapes, split CRLF, line-cap accounting before CR strip, and EOF flush).
+pub struct CodexChunkScanner {
+    pub latest: Option<CodexTokenSplit> = .None
+    pub skip_oversized: bool = false
+    pub had_oversized: bool = false
+}
+
+pub fn CodexChunkScanner.feed(
+    mut st: CodexChunkScanner,
+    chunk: [u8],
+    mut line_buf: std.bytes.Bytes,
+) {
+    if chunk.len == 0 { return }
+    let first_nl = std.bytes.find_byte(chunk, 0, chunk.len, '\n')
+    if first_nl == chunk.len {
+        if !st.skip_oversized {
+            if line_buf.len() + chunk.len > MAX_LINE_BYTES {
+                line_buf.clear()
+                st.skip_oversized = true
+                st.had_oversized = true
+            } else {
+                line_buf.push_bytes(chunk)
+            }
+        }
+        return
+    }
+
+    // 1. Complete carried prefix + first_nl segment in chronological order.
+    if st.skip_oversized {
+        st.skip_oversized = false
+    } else if line_buf.is_empty() {
+        let seg = chunk[0..first_nl]
+        if seg.len > MAX_LINE_BYTES {
+            st.had_oversized = true
+        } else {
+            let end = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
+            if end > 0 { scan_codex_line_into(seg[..end], mut st.latest) }
+        }
+    } else {
+        if line_buf.len() + first_nl <= MAX_LINE_BYTES {
+            line_buf.push_bytes(chunk[0..first_nl])
+            let v = line_buf.view_of()
+            let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
+            if end > 0 { scan_codex_line_into(v[..end], mut st.latest) }
+        } else {
+            st.had_oversized = true
+        }
+        line_buf.clear()
+    }
+
+    // 2. Scan interior complete lines [first_nl + 1 .. last_nl) with merged SIMD prefilter.
+    let last_nl = std.bytes.rfind_byte(chunk, '\n') ?? first_nl
+    if last_nl > first_nl {
+        scan_codex_interior_chunk(chunk[first_nl + 1..last_nl], mut st.had_oversized, mut st.latest)
+    }
+
+    // 3. Carry trailing partial line after last_nl into line_buf.
+    let tail_start = last_nl + 1
+    if tail_start < chunk.len {
+        let tail = chunk[tail_start..chunk.len]
+        if tail.len > MAX_LINE_BYTES {
+            st.skip_oversized = true
+            st.had_oversized = true
+        } else {
+            line_buf.push_bytes(tail)
+        }
+    }
+}
+
+pub fn CodexChunkScanner.finish(
+    mut st: CodexChunkScanner,
+    line_buf: std.bytes.Bytes,
+) -> (bool, Option<CodexTokenSplit>) {
+    if !st.skip_oversized && !line_buf.is_empty() {
+        let v = line_buf.view_of()
+        let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
+        if end > 0 { scan_codex_line_into(v[..end], mut st.latest) }
+    }
+    if st.had_oversized { (false, .None) } else { (true, st.latest) }
+}
+
+priv fn scan_codex_object_into(obj: std.json.Cursor, mut latest: Option<CodexTokenSplit>) {
     let payload = obj.field("payload") catch { std.json.Bad { .. } => return }
     let info = payload.field("info") catch { std.json.Bad { .. } => return }
     let tc = info.field("total_token_usage") catch { std.json.Bad { .. } => return }
@@ -259,15 +468,65 @@ priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {
     }
 }
 
+priv const CODEX_BATCH_FLUSH_BYTES: u64 = 2_097_152
+
+/// Fast chunk-prefiltered streaming scan of a Codex rollout file (`.jsonl` or `.jsonl.zst`)
+/// using reusable worker `ScanScratch` and a `LargeWfGate` concurrency cap for `2-4 MiB` `.zst`
+/// whole-frame decodes. Whole-frame `.zst` files and plain reads pass straight to
+/// `CodexChunkScanner` with zero copy; streaming `.zst` 128 KiB blocks batch into 2 MiB chunks
+/// before reverse SIMD scanning so superseded blocks are skipped. Returns `(ok, split)` so failed
+/// I/O, oversized lines, or corrupt zstd streams are never cached as empty.
+pub fn scan_codex_rollout_split_gated_with(
+    file_path: str,
+    mut scratch: ScanScratch,
+    gate: LargeWfGate,
+) -> (bool, Option<CodexTokenSplit>) needs { std.sys.Fs } {
+    scratch.line_buf.clear()
+    scratch.codex_batch.clear()
+    let line_buf = std.mem.replace(mut scratch.line_buf, std.bytes.Bytes.new())
+    let batch_buf = std.mem.replace(mut scratch.codex_batch, std.bytes.Bytes.new())
+    let is_zst = file_path.ends_with(".zst")
+
+    let scanner = CodexChunkScanner {}
+    let ok = for_each_chunk_file_gated_with(file_path, MAX_ZSTD_OUT_BYTES, mut scratch, gate) { chunk, is_whole =>
+        if is_whole || !is_zst {
+            if !batch_buf.is_empty() {
+                scanner.feed(batch_buf.view_of(), mut line_buf)
+                batch_buf.clear()
+            }
+            scanner.feed(chunk, mut line_buf)
+        } else {
+            batch_buf.push_bytes(chunk)
+            if batch_buf.len() >= CODEX_BATCH_FLUSH_BYTES {
+                scanner.feed(batch_buf.view_of(), mut line_buf)
+                batch_buf.clear()
+            }
+        }
+    }
+    if ok && !batch_buf.is_empty() {
+        scanner.feed(batch_buf.view_of(), mut line_buf)
+        batch_buf.clear()
+    }
+    let result = if ok { scanner.finish(line_buf) } else { (false, .None) }
+    scratch.line_buf = move line_buf
+    scratch.codex_batch = move batch_buf
+    scratch.shrink_transient()
+    result
+}
+
+pub fn scan_codex_rollout_split_with(
+    file_path: str,
+    mut scratch: ScanScratch,
+) -> (bool, Option<CodexTokenSplit>) needs { std.sys.Fs } {
+    let gate = LargeWfGate.disabled()
+    scan_codex_rollout_split_gated_with(file_path, mut scratch, gate)
+}
+
 /// Fast byte-prefiltered streaming scan of a Codex rollout file (`.jsonl` or `.jsonl.zst`).
 /// Returns `(ok, split)` so failed I/O or corrupt zstd streams are never cached as empty.
 pub fn scan_codex_rollout_split(file_path: str) -> (bool, Option<CodexTokenSplit>) needs { std.sys.Fs } {
-    let latest: Option<CodexTokenSplit> = .None
-    let ok = for_each_line_file(file_path) { line =>
-        scan_codex_line_into(line, mut latest)
-    }
-    if !ok { return (false, .None) }
-    (true, latest)
+    let scratch = ScanScratch.new_light()
+    scan_codex_rollout_split_with(file_path, mut scratch)
 }
 
 pub fn scan_codex_rollout_bytes(data: [u8]) -> Option<CodexTokenSplit> {
@@ -279,15 +538,17 @@ pub fn scan_codex_rollout_bytes(data: [u8]) -> Option<CodexTokenSplit> {
     latest
 }
 
-pub fn estimate_codex_thread_cost(
+pub fn estimate_codex_thread_cost_memo(
     pricing: PricingCatalog,
+    mut memo: PricingMemo,
     thread: CodexThreadRec,
     split: Option<CodexTokenSplit>,
 ) -> f64 {
     if thread.tokens_used == 0 { return 0.0 }
-    if split is .Some(sp) && sp.uncached >= 0 {
-        return estimate_api_cost(
+    if split is .Some(sp) {
+        return estimate_api_cost_memo(
             pricing,
+            mut memo,
             thread.model_key,
             sp.uncached.to_f64(),
             sp.cached.to_f64(),
@@ -298,61 +559,58 @@ pub fn estimate_codex_thread_cost(
     }
     let t = thread.tokens_used.to_f64()
     if thread.tokens_used <= 35000 {
-        return estimate_api_cost(pricing, thread.model_key, t * 0.8, t * 0.19, 0.0, t * 0.01, false)
+        return estimate_api_cost_memo(pricing, mut memo, thread.model_key, t * 0.8, t * 0.19, 0.0, t * 0.01, false)
     }
-    estimate_api_cost(pricing, thread.model_key, t * 0.06, t * 0.937, 0.0, t * 0.003, false)
+    estimate_api_cost_memo(pricing, mut memo, thread.model_key, t * 0.06, t * 0.937, 0.0, t * 0.003, false)
 }
 
-pub fn build_codex_sessions(
-    threads: [CodexThreadRec],
-    prompts_by_session: Map<str, Vec<i64>>,
-    splits_by_id: Map<str, CodexTokenSplit>,
+pub fn build_codex_session_memo(
+    th: CodexThreadRec,
+    times: Option<view Vec<i64>>,
+    split: Option<CodexTokenSplit>,
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    start_cutoff_day: i64,
-) -> Vec<SessionData> {
-    let sessions: Vec<SessionData> = []
-    for i in 0..threads.len {
-        let th = threads[i].clone()
-        let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
-        let end_day = ms_to_local_day_num(tz, end_ms)
-        let has_prompts = prompts_by_session.contains_str(th.id)
-        if end_day < start_cutoff_day && !has_prompts { continue }
-
-        let start_day = ms_to_local_day_num(tz, th.created_ms)
-        let split_opt = splits_by_id.lookup_str(th.id)
-        let thread_cost = estimate_codex_thread_cost(pricing, th, split_opt)
-        let models_used: Vec<str> = [th.model_key.clone()]
-        let days: Vec<DayActivity> = []
-
-        if prompts_by_session.get_view_str(th.id) is .Some(ptimes) && !ptimes.is_empty() {
-            let per_day: Map<i64, u64> = Map.new()
-            for j in 0..ptimes.len() {
-                let dnum = ms_to_local_day_num(tz, ptimes[j])
-                let idx = per_day.ensure(dnum, 0)
-                let vals = per_day.values_view_mut()
-                vals[idx] = sat_add_u64(vals[idx], 1)
-            }
-            let total_prompts = ptimes.len().to_f64()
-            let dk = per_day.keys_view()
-            let dv = per_day.values_view()
-            for j in 0..dk.len {
-                let count = dv[j]
-                let frac = count.to_f64() / total_prompts
-                let tok = std.f64.round(th.tokens_used.to_f64() * frac).to_u64()
-                session_add_activity(mut days, dk[j], th.model_key, sat_add_u64(count, count), tok, thread_cost * frac)
-            }
-        } else {
-            let msg_count: u64 = if th.tokens_used > 0 { 2 } else { 0 }
-            session_add_activity(mut days, start_day, th.model_key, msg_count, th.tokens_used, thread_cost)
+    mut memo: PricingMemo,
+) -> SessionData {
+    let start_day = ms_to_local_day_num(tz, th.created_ms)
+    let thread_cost = estimate_codex_thread_cost_memo(pricing, mut memo, th, split)
+    let days: Vec<DayActivity> = []
+    if times is .Some(ptimes) && !ptimes.is_empty() {
+        let per_day: Map<i64, u64> = Map.new()
+        for j in 0..ptimes.len() {
+            let dnum = ms_to_local_day_num(tz, ptimes[j])
+            let idx = per_day.ensure(dnum, 0)
+            let vals = per_day.values_view_mut()
+            vals[idx] = sat_add_u64(vals[idx], 1)
         }
-
-        sessions.push(SessionData {
-            harness: "codex",
-            start_day_num: start_day,
-            models_used: move models_used,
-            days: move days,
-        })
+        let total_prompts = ptimes.len().to_f64()
+        let dk = per_day.keys_view()
+        let dv = per_day.values_view()
+        for j in 0..dk.len {
+            let count = dv[j]
+            let frac = count.to_f64() / total_prompts
+            let tok = std.f64.round(th.tokens_used.to_f64() * frac).to_u64()
+            session_add_activity(mut days, dk[j], th.model_key, sat_add_u64(count, count), tok, thread_cost * frac)
+        }
+    } else {
+        let msg_count: u64 = if th.tokens_used > 0 { 2 } else { 0 }
+        session_add_activity(mut days, start_day, th.model_key, msg_count, th.tokens_used, thread_cost)
     }
-    sessions
+    SessionData {
+        harness: "codex",
+        start_day_num: start_day,
+        models_used: [th.model_key.clone()],
+        days: move days,
+    }
+}
+
+pub fn build_codex_session(
+    th: CodexThreadRec,
+    times: Option<view Vec<i64>>,
+    split: Option<CodexTokenSplit>,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+) -> SessionData {
+    let memo = PricingMemo.new()
+    build_codex_session_memo(th, times, split, tz, pricing, mut memo)
 }

@@ -1,0 +1,948 @@
+namespace agent_breakdown_blood_tui
+
+test "dir_stamp_is_fresh rejects same-tick, future, and coarse recent stamps" {
+    let now_ns: i64 = 1_700_000_010_500_000_000
+    assert dir_stamp_is_fresh(dir_stamp_missing(), now_ns)
+
+    // Nanosecond APFS timestamp ~10.123 ms in the past -> fresh
+    let aged_ns = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: now_ns - 10_123_456,
+        ctime_ns: now_ns - 10_123_456,
+    }
+    assert dir_stamp_is_fresh(aged_ns, now_ns)
+
+    // Same-tick (within 1 ms) -> rejected
+    let same_tick = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: now_ns - 10_000_000,
+        ctime_ns: now_ns - 500_000,
+    }
+    assert !dir_stamp_is_fresh(same_tick, now_ns)
+
+    // Future mtime -> rejected
+    let future = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: now_ns + 5_000_000,
+        ctime_ns: now_ns - 10_000_000,
+    }
+    assert !dir_stamp_is_fresh(future, now_ns)
+
+    // Coarse millisecond/10ms filesystem: within 50ms -> rejected; >= 60ms -> accepted
+    let ms_recent = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: 1_700_000_010_480_000_000,
+        ctime_ns: 1_700_000_010_480_000_000,
+    }
+    assert !dir_stamp_is_fresh(ms_recent, now_ns)
+
+    let ms_aged = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: 1_700_000_010_400_000_000,
+        ctime_ns: 1_700_000_010_400_000_000,
+    }
+    assert dir_stamp_is_fresh(ms_aged, now_ns)
+
+    // Coarse whole-second filesystem: within 2s -> rejected; >= 3s -> accepted
+    let coarse_recent = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: 1_700_000_009_000_000_000,
+        ctime_ns: 1_700_000_009_000_000_000,
+    }
+    assert !dir_stamp_is_fresh(coarse_recent, now_ns)
+
+    let coarse_aged = DirStamp {
+        present: true,
+        dev: 1,
+        inode: 2,
+        inode_hi: 0,
+        mtime_ns: 1_700_000_005_000_000_000,
+        ctime_ns: 1_700_000_005_000_000_000,
+    }
+    assert dir_stamp_is_fresh(coarse_aged, now_ns)
+}
+
+test "dir cache disables persistence on MemFs where mode and ctime are virtual" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/root/proj")?
+        std.sys.write_text("/root/proj/a.jsonl", "{}\n")?
+        assert stat_dir_stamp("/root", true) is .None
+        assert stat_dir_stamp("/root/proj", false) is .None
+
+        let cpath = "/cache/pi-dirs-v1.bin"
+        let (ok1, f1) = discover_sessions_cached(["/root"], time.TimeZone.utc(), -100_000, 10_000_000_000, .Some(cpath.clone()))
+        assert ok1 && f1.len() == 1
+        // Virtual FS must not persist a directory cache for present directories.
+        assert !fs_exists(cpath)
+
+        // Adding another file in MemFs (which does not bump dir mtime/ctime) is still discovered.
+        std.sys.write_text("/root/proj/b.jsonl", "{}\n")?
+        let (ok2, f2) = discover_sessions_cached(["/root"], time.TimeZone.utc(), -100_000, 10_000_000_000, .Some(cpath.clone()))
+        assert ok2 && f2.len() == 2
+    }
+}
+
+test "validated dir-membership cache detects leaf edits, empty-dir additions, deletions, symlinks, and corruption" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_dir_test_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let root = "${base}/sessions"
+        let proj_a = "${root}/proj_a"
+        let empty_dir = "${root}/empty_proj"
+        let link_target = "${base}/external_dir"
+        let cache_file = "${base}/cache/pi-dirs-v1.bin"
+        std.sys.Fs.make_dir_all(proj_a)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        std.sys.Fs.make_dir_all(link_target)?
+        let leaf_a = "${proj_a}/s1.jsonl"
+        std.sys.write_text(leaf_a, "{\"a\":1}\n")?
+        std.sys.write_text("${link_target}/hidden.jsonl", "{\"h\":1}\n")?
+
+        let tz = time.TimeZone.utc()
+        let future_now = std.sys.Clock.wall().ns + 5_000_000_000
+
+        // Run 1: builds and persists dir cache (including empty_proj).
+        let (ok1, files1) = discover_sessions_cached([root.clone()], tz, -100_000, future_now, .Some(cache_file.clone()))
+        assert ok1 && files1.len() == 1 && files1[0].path == leaf_a
+        assert fs_exists(cache_file)
+        let orig_size = files1[0].size
+
+        // Run 2 (cache hit): descriptor-level in-place append leaves parent dir stamp IDENTICAL
+        // (proving dir-membership cache hit!), yet real per-leaf stat() MUST observe the new size!
+        let dir_stamp_before = stat_dir_stamp(proj_a, false)
+        {
+            let fd = std.sys.Fs.open(leaf_a, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"extra\":\"in-place-append\"}\n")?
+        }
+        let dir_stamp_after = stat_dir_stamp(proj_a, false)
+        assert dir_stamp_before is .Some(_) && dir_stamp_before == dir_stamp_after
+        let (ok2, files2) = discover_sessions_cached([root.clone()], tz, -100_000, future_now, .Some(cache_file.clone()))
+        assert ok2 && files2.len() == 1 && files2[0].size > orig_size
+
+        // Run 3: adding a file inside the previously empty nested dir MUST invalidate dir cache.
+        let leaf_empty = "${empty_dir}/s2.jsonl"
+        std.sys.write_text(leaf_empty, "{\"b\":2}\n")?
+        let future_now2 = std.sys.Clock.wall().ns + 10_000_000_000
+        let (ok3, files3) = discover_sessions_cached([root.clone()], tz, -100_000, future_now2, .Some(cache_file.clone()))
+        assert ok3 && files3.len() == 2
+
+        // Run 4: deleting a nested leaf evicts it cleanly.
+        std.sys.Fs.remove(leaf_empty)?
+        let future_now3 = std.sys.Clock.wall().ns + 15_000_000_000
+        let (ok4, files4) = discover_sessions_cached([root.clone()], tz, -100_000, future_now3, .Some(cache_file.clone()))
+        assert ok4 && files4.len() == 1 && files4[0].path == leaf_a
+
+        // Run 5: replacing a cached child dir with a symlink MUST fail child lstat validation
+        // and exclude files behind the symlinked child.
+        std.sys.Fs.remove_tree(empty_dir)?
+        std.sys.Fs.symlink(link_target, empty_dir)?
+        let future_now4 = std.sys.Clock.wall().ns + 20_000_000_000
+        let (ok5, files5) = discover_sessions_cached([root.clone()], tz, -100_000, future_now4, .Some(cache_file.clone()))
+        assert ok5 && files5.len() == 1 && files5[0].path == leaf_a
+
+        // Run 6: corrupt/truncated dir cache file falls back cleanly to a fresh walk.
+        std.sys.Fs.write_atomic(cache_file, "ABDC\x01corrupt")?
+        let (ok6, files6) = discover_sessions_cached([root.clone()], tz, -100_000, future_now4, .Some(cache_file.clone()))
+        assert ok6 && files6.len() == 1 && files6[0].path == leaf_a
+    }
+}
+
+test "Antigravity parallel root cache preserves priority and detects nested leaf edits and new convs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_agy_test_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let logs1 = "${base}/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs"
+        std.sys.Fs.make_dir_all(logs1)?
+        let full1 = "${logs1}/transcript_full.jsonl"
+        let compact1 = "${logs1}/transcript.jsonl"
+        std.sys.write_text(full1, "{\"type\":\"USER_INPUT\"}\n")?
+        std.sys.write_text(compact1, "{\"type\":\"USER_INPUT\",\"c\":1}\n")?
+
+        let tz = time.TimeZone.utc()
+        let cfile = "${base}/cache/agy-dirs-v1.bin"
+        let now1 = std.sys.Clock.wall().ns + 5_000_000_000
+
+        // Run 1: transcript_full.jsonl takes priority over transcript.jsonl; root cache written.
+        let (ok1, files1) = collect_antigravity_transcripts_cached(base, tz, -100_000, now1, .Some(cfile.clone()))
+        assert ok1 && files1.len() == 1 && files1[0].path == full1
+        assert fs_exists(cfile)
+        let size1 = files1[0].size
+
+        // Run 2 (root cache hit): descriptor-level in-place append to nested transcript_full.jsonl
+        // leaves root dir stamp identical while fresh per-conv leaf stat() catches the edit!
+        let root_stamp_before = stat_dir_stamp("${base}/.gemini/antigravity-cli/brain", true)
+        {
+            let fd = std.sys.Fs.open(full1, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":123}\n")?
+        }
+        let root_stamp_after = stat_dir_stamp("${base}/.gemini/antigravity-cli/brain", true)
+        assert root_stamp_before is .Some(_) && root_stamp_before == root_stamp_after
+        let (ok2, files2) = collect_antigravity_transcripts_cached(base, tz, -100_000, now1, .Some(cfile.clone()))
+        assert ok2 && files2.len() == 1 && files2[0].size > size1
+
+        // Run 3: adding a new conversation dir invalidates the root dir cache.
+        let logs2 = "${base}/.gemini/antigravity/brain/conv-2/.system_generated/logs"
+        std.sys.Fs.make_dir_all(logs2)?
+        let full2 = "${logs2}/transcript_full.jsonl"
+        std.sys.write_text(full2, "{\"type\":\"USER_INPUT\"}\n")?
+        let now2 = std.sys.Clock.wall().ns + 10_000_000_000
+        let (ok3, files3) = collect_antigravity_transcripts_cached(base, tz, -100_000, now2, .Some(cfile.clone()))
+        assert ok3 && files3.len() == 2
+    }
+}
+
+test "pricing-v1.bin caches resolved catalog lazily and invalidates on same-size content edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("BUN_INSTALL", "/bun")
+        let pdir = "/bun/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+        let cpath = "/cache/pricing-v1.bin"
+        std.sys.Fs.make_dir_all(pdir)?
+        std.sys.write_text("${pdir}/ignore.txt", "not json")?
+        std.sys.write_text("${pdir}/a.json", "{\"g\":{\"m\":{\"id\":\"prov/test-model\",\"cost\":{\"input\":2,\"output\":4}}}}")?
+
+        // Cold load: parses JSON, writes pricing-v1.bin, returns resolved catalog.
+        let lp1 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp1.complete && lp1.resolved
+        assert fs_exists(cpath)
+        let r1 = lp1.cat.lookup("prov/test-model")
+        assert r1 is .Some(_)
+        if r1 is .Some(rate) { assert rate.input == 2.0 && rate.output == 4.0 }
+        let sig1 = lp1.sig.clone()
+
+        // Warm hit: skips JSON parse and catalog unpack (resolved == false!), keeps exact sig.
+        let lp2 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp2.complete && !lp2.resolved && lp2.sig == sig1
+        // Lazy resolve unpacks the cached catalog cleanly.
+        lp2.ensure_resolved("/home/u")
+        assert lp2.resolved
+        if lp2.cat.lookup("test-model") is .Some(rate) {
+            assert rate.input == 2.0 && rate.output == 4.0
+        } else {
+            assert false
+        }
+
+        // Same-size edit with preserved mtime (MemFs): MUST invalidate pricing-v1.bin!
+        std.sys.write_text("${pdir}/a.json", "{\"g\":{\"m\":{\"id\":\"prov/test-model\",\"cost\":{\"input\":9,\"output\":4}}}}")?
+        let lp3 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp3.complete && lp3.resolved && lp3.sig != sig1
+        if lp3.cat.lookup("prov/test-model") is .Some(rate) {
+            assert rate.input == 9.0
+        } else {
+            assert false
+        }
+
+        // Corrupt pricing-v1.bin falls back cleanly without crashing or returning stale rates.
+        std.sys.Fs.write_atomic(cpath, "ABPC\x01broken")?
+        let lp4 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp4.complete && lp4.resolved && lp4.sig == lp3.sig
+    }
+}
+
+test "cache-v1.bin persists opencode_cutoff and apply_opencode_refresh guards empty deps" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let cpath = "/cache/cache-v1.bin"
+        let dep = CachedFileKey { path: "/home/u/.local/share/opencode/opencode.db", mtime_ns: 100, size: 50 }
+        let sess = SessionData {
+            harness: "opencode",
+            start_day_num: 20_050,
+            models_used: ["opencode/m"],
+            days: [],
+        }
+        let idx = empty_cache_index("utc", "psig")
+        idx.opencode_cutoff = .Some(20_000)
+        idx.opencode = SessionSnapshot { deps: [dep.clone()], sessions: [sess.clone()] }
+        idx.dirty = true
+        save_cache_index(cpath, idx)
+
+        let .Some(c) = load_cache_index_for_tz(cpath, "utc") else { assert false; return }
+        assert c.pricing_sig == "psig" && c.opencode_cutoff is .Some(20_000)
+
+        // Updating with valid dep & new cutoff persists; empty dep + non-empty sessions is rejected.
+        let hit = apply_opencode_refresh(true, [dep], true, [sess.clone()], 20_001, mut c)
+        assert hit is .None && c.opencode_cutoff is .Some(20_001) && c.dirty
+        let bad = apply_opencode_refresh(true, [], true, [sess], 20_002, mut c)
+        assert bad is .Some(_) && c.opencode.sessions.is_empty() && c.opencode_cutoff is .None
+    }
+}
+
+test "lazy pricing unpack recovery revalidates signature and marks complete=false on drift" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("BUN_INSTALL", "/bun")
+        let pdir = "/bun/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+        let cpath = "/cache/pricing-v1.bin"
+        std.sys.Fs.make_dir_all(pdir)?
+        std.sys.write_text("${pdir}/a.json", "{\"g\":{\"m\":{\"id\":\"prov/rec-model\",\"cost\":{\"input\":2,\"output\":4}}}}")?
+
+        let lp1 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp1.complete && lp1.resolved
+        let sig1 = lp1.sig.clone()
+
+        // Forge a checksum-valid pricing-v1.bin whose catalog tail is corrupted (0x80 unfinished varint).
+        let raw = std.sys.Fs.read_regular_bounded(cpath, 1_048_576)?
+        let end = raw.len() - 8
+        let frame = raw.slice_mut(0, raw.len())
+        frame[end - 1] = 0x80u8
+        let csum = std.hash.wyhash(frame[..end], 0)
+        std.bytes.store_u64_le_slice(mut frame, end, csum)
+        std.sys.Fs.write_atomic(cpath, raw.view_of())?
+
+        // Header matches content hash before source drift, returning lazy handle.
+        let lp2 = load_pricing_lazy("/home/u", .Some(cpath.clone()))
+        assert lp2.complete && !lp2.resolved && lp2.sig == sig1
+
+        // Now source changes before ensure_resolved unpacks the corrupted catalog tail!
+        std.sys.write_text("${pdir}/a.json", "{\"g\":{\"m\":{\"id\":\"prov/rec-model\",\"cost\":{\"input\":7,\"output\":4}}}}")?
+        lp2.ensure_resolved_from_dir(pdir)
+        assert lp2.resolved
+        // Recovery MUST detect signature drift and refuse completeness so stale sig is never published.
+        assert !lp2.complete && lp2.sig != sig1
+        if lp2.cat.lookup("prov/rec-model") is .Some(rate) {
+            assert rate.input == 7.0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ActivityIndex and build_range_from_activity match build_range across single, multi, model-less, and undated models" {
+    let today: i64 = 20_445
+    // 1. Pure single-model session on 1 day with >u32::MAX token count (exercises wide_counts=1 in compact format)
+    let s1 = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/gpt-5"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 4,
+            tokens: 5_000_000_000u64,
+            total_cost: 0.125,
+            by_model: [ModelDayStats { model: "openai/gpt-5", messages: 4, tokens: 5_000_000_000u64, cost: 0.125 }],
+        }],
+    }
+    // 2. Multi-model session with an idle start day and an undated model in models_used
+    let s2 = SessionData {
+        harness: "claude",
+        start_day_num: today - 2,
+        models_used: ["anthropic/claude-opus-5", "anthropic/idle-model"],
+        days: [DayActivity {
+            day_num: today - 1,
+            messages: 5,
+            tokens: 25_000,
+            total_cost: 0.45,
+            by_model: [
+                ModelDayStats { model: "anthropic/claude-opus-5", messages: 3, tokens: 20_000, cost: 0.35 },
+                ModelDayStats { model: "anthropic/claude-sonnet-5", messages: 2, tokens: 5_000, cost: 0.10 },
+            ],
+        }],
+    }
+    // 3. Model-less session (unattributed)
+    let s3 = SessionData {
+        harness: "omp",
+        start_day_num: today,
+        models_used: [],
+        days: [DayActivity {
+            day_num: today,
+            messages: 2,
+            tokens: 1_500,
+            total_cost: 0.0,
+            by_model: [],
+        }],
+    }
+    let sessions: [SessionData; 3] = [s1, s2, s3]
+    let activity = build_activity_index(sessions)
+    let packed = std.buf.new<u8>()
+    assert pack_activity_index_compact(activity, mut packed)
+
+    for mode in [GroupMode.Harness, GroupMode.Model] {
+        for filter in ["all", "claude", "pi,omp"] {
+            let expected = build_range(sessions, today, 30, filter, mode)
+            let got = build_range_from_activity(activity, today, 30, filter, mode)
+            let .Some(got_p) = build_range_from_packed_activity(packed.view_of(), today, 30, filter, mode, true) else {
+                assert false
+                return
+            }
+            assert got.sessions == expected.sessions
+            assert got.total_messages == expected.total_messages
+            assert got.total_tokens == expected.total_tokens
+            assert got_p.total_tokens == expected.total_tokens
+            assert std.f64.to_bits(got.total_cost) == std.f64.to_bits(expected.total_cost)
+            assert std.f64.to_bits(got_p.total_cost) == std.f64.to_bits(expected.total_cost)
+            let r_exp = render_cli_once_ascii(expected, 0, filter, mode, 96)
+            assert render_cli_once_ascii(got, 0, filter, mode, 96) == r_exp
+            assert render_cli_once_ascii(got_p, 0, filter, mode, 96) == r_exp
+            let c_exp = render_cli_once_ascii(expected, 3, filter, mode, 96)
+            assert render_cli_once_ascii(got, 3, filter, mode, 96) == c_exp
+        }
+    }
+
+    // Out-of-i32 day_num is rejected by pack_activity_index_compact instead of falling back to wide format.
+    let wide_idx = ActivityIndex {
+        models: ["openai/gpt-5"],
+        rows: [ActivityRow {
+            harness_id: 0u8,
+            kind: ROW_KIND_BOTH,
+            starts: 1u8,
+            model_id: 0u32,
+            day_num: 3_000_000_000,
+            messages: 1,
+            tokens: 1,
+            cost: 0.0,
+        }],
+    }
+    let wbuf = std.buf.new<u8>()
+    assert !pack_activity_index_compact(wide_idx, mut wbuf)
+}
+
+test "activity-v1.bin round-trips, validates cutoff/tz/corruption, and powers load_cli_range fast path" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        std.sys.Env.Test.set("TZ", "UTC")
+
+        let root = "/home/u/.pi/agent/sessions/proj"
+        std.sys.Fs.make_dir_all(root)?
+        let leaf = "${root}/s1.jsonl"
+        let doc1 = "{\"type\":\"session\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n{\"type\":\"message\",\"model\":\"openai/gpt-5\",\"usage\":{\"input\":1000,\"output\":500,\"totalTokens\":1500}}\n"
+        std.sys.write_text(leaf, doc1)?
+
+        let apath = activity_cache_path("/home/u")
+        assert !fs_exists(apath)
+
+        // Cold run: builds and writes activity-v1.bin
+        let r1 = load_cli_range(.None, false, 30, "all", .Harness)
+        assert r1.total_tokens == 1500 && r1.sessions == 1
+        assert fs_exists(apath)
+
+        // Warm run: hits activity-v1.bin fast path
+        let r2 = load_cli_range(.None, false, 30, "all", .Harness)
+        assert r2.total_tokens == 1500 && r2.sessions == 1
+
+        // Leaf edit (size change): MUST invalidate activity-v1.bin!
+        let doc2 = "${doc1}{\"type\":\"message\",\"model\":\"openai/gpt-5\",\"usage\":{\"input\":400,\"output\":100,\"totalTokens\":500}}\n"
+        std.sys.write_text(leaf, doc2)?
+        let r3 = load_cli_range(.None, false, 30, "all", .Harness)
+        assert r3.total_tokens == 2000 && r3.sessions == 1
+
+        // Corrupt activity-v1.bin falls back cleanly to cache-v1.bin / rebuild.
+        std.sys.Fs.write_atomic(apath, "ABAC\x01bad-payload")?
+        let r4 = load_cli_range(.None, false, 30, "all", .Harness)
+        assert r4.total_tokens == 2000 && r4.sessions == 1
+
+        // Explicit TZ & cutoff invalidation on activity-v1.bin (prepare_activity_snapshot).
+        let tz_loaded = load_local_tz_with_sig(0)
+        assert prepare_activity_snapshot(apath, tz_loaded.sig, -364, "/home/u", 0, 30, "all", .Harness) is .Some(_)
+        assert prepare_activity_snapshot(apath, "env:America/New_York:-18000:0::1", -364, "/home/u", 0, 30, "all", .Harness) is .None
+        assert prepare_activity_snapshot(apath, tz_loaded.sig, -363, "/home/u", 1, 30, "all", .Harness) is .None
+
+        // Invalid model_id is refused by pack_activity_index_compact so it is never persisted.
+        let bad_idx = ActivityIndex {
+            models: [],
+            rows: [ActivityRow {
+                harness_id: 0u8,
+                kind: ROW_KIND_BOTH,
+                starts: 1u8,
+                model_id: 99u32,
+                day_num: 0,
+                messages: 1,
+                tokens: 1,
+                cost: 0.0,
+            }],
+        }
+        let bad_act_path = "/cache/bad-activity.bin"
+        save_activity_snapshot_at(bad_act_path, -364, .None, .None, tz_loaded.sig, "psig", [], bad_idx, ActivityDepsDigest {})
+        assert !fs_exists(bad_act_path)
+
+        // Packed Codex rollouts in activity-v1.bin validate archived files AND reject live promotion!
+        let live_r = "/home/u/.codex/sessions/2026/12/rollout-p.jsonl"
+        let arch_r = "/home/u/traces/codex/sessions/rollout-p.jsonl.zst"
+        std.sys.Fs.make_dir_all("/home/u/.codex/sessions/2026/12")?
+        std.sys.Fs.make_dir_all("/home/u/traces/codex/sessions")?
+        std.sys.write_text(arch_r, "archived-bytes")?
+        let (_, ak_opt) = stat_file_key(arch_r)
+        let .Some(ak) = move ak_opt else { assert false; return }
+        let rdeps: [ActivityRolloutDep; 1] = [ActivityRolloutDep {
+            source: live_r.clone(),
+            kind: ROLLOUT_TRACES_ZST,
+            mtime_ns: ak.mtime_ns,
+            size: ak.size,
+        }]
+        let r_act_path = "/cache/rollout-activity.bin"
+        save_activity_snapshot_at(r_act_path, -364, .None, .None, tz_loaded.sig, "psig", rdeps, ActivityIndex {}, ActivityDepsDigest {})
+        assert prepare_activity_snapshot(r_act_path, tz_loaded.sig, -364, "/home/u", 0, 30, "all", .Harness) is .Some(_)
+        // Promoting live rollout ahead of archive MUST invalidate prepare_activity_snapshot!
+        std.sys.write_text(live_r, "live-promoted")?
+        assert prepare_activity_snapshot(r_act_path, tz_loaded.sig, -364, "/home/u", 0, 30, "all", .Harness) is .None
+    }
+}
+
+test "build_range_from_activity and streaming packed decoder preserve per-day harness encounter order" {
+    let today: i64 = 20_445
+    // Deliberately put `omp` (id 4) BEFORE `pi` (id 0) and `claude` (id 3) on the SAME day!
+    let s_omp = SessionData {
+        harness: "omp",
+        start_day_num: today,
+        models_used: ["openai/gpt-5"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 2,
+            tokens: 1000,
+            total_cost: 0.10,
+            by_model: [ModelDayStats { model: "openai/gpt-5", messages: 2, tokens: 1000, cost: 0.10 }],
+        }],
+    }
+    let s_pi = SessionData {
+        harness: "pi",
+        start_day_num: today,
+        models_used: ["openai/gpt-5"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 2,
+            tokens: 1000,
+            total_cost: 0.10,
+            by_model: [ModelDayStats { model: "openai/gpt-5", messages: 2, tokens: 1000, cost: 0.10 }],
+        }],
+    }
+    let s_claude = SessionData {
+        harness: "claude",
+        start_day_num: today,
+        models_used: ["anthropic/claude-opus-5"],
+        days: [DayActivity {
+            day_num: today,
+            messages: 2,
+            tokens: 1000,
+            total_cost: 0.10,
+            by_model: [ModelDayStats { model: "anthropic/claude-opus-5", messages: 2, tokens: 1000, cost: 0.10 }],
+        }],
+    }
+    let sessions: [SessionData; 3] = [s_omp, s_pi, s_claude]
+    let ref_range = build_range(sessions, today, 7, "all", .Harness)
+    let act = build_activity_index(sessions)
+    let got_range = build_range_from_activity(act, today, 7, "all", .Harness)
+
+    let packed = std.buf.new<u8>()
+    assert pack_activity_index_compact(act, mut packed)
+    let stream_opt = build_range_from_packed_activity(packed.view_of(), today, 7, "all", .Harness, true)
+    assert stream_opt is .Some(_)
+    let .Some(stream_range) = move stream_opt else { return }
+
+    // Daily map key order on `today` (index 6) MUST be exact encounter order: ["omp", "pi", "claude"]!
+    let di: u64 = 6
+    let ref_keys = ref_range.days[di].tokens_by_key.keys_view()
+    let got_keys = got_range.days[di].tokens_by_key.keys_view()
+    let str_keys = stream_range.days[di].tokens_by_key.keys_view()
+    assert ref_keys.len == 3 && got_keys.len == 3 && str_keys.len == 3
+    for i in 0..3u64 {
+        assert got_keys[i] == ref_keys[i]
+        assert str_keys[i] == ref_keys[i]
+    }
+    assert got_keys[0] == "omp" && got_keys[1] == "pi" && got_keys[2] == "claude"
+
+    // Also verify Model-mode streaming decode matches build_range identically.
+    let ref_m = build_range(sessions, today, 7, "all", .Model)
+    let str_m_opt = build_range_from_packed_activity(packed.view_of(), today, 7, "all", .Model, true)
+    assert str_m_opt is .Some(_)
+    let .Some(str_m) = move str_m_opt else { return }
+    assert render_cli_once_ascii(ref_m, 0, "all", .Model, 96) == render_cli_once_ascii(str_m, 0, "all", .Model, 96)
+}
+
+test "packed activity guards forged n_models OOM and unauthorized opencode rows" {
+    let forged = std.buf.new<u8>()
+    bind.put_le(mut forged, 0xffff_ffffu64, 4) // n_models
+    bind.put_le(mut forged, 0u64, 4)           // models_byte_len
+    bind.put_le(mut forged, 0u64, 4)           // n_rows
+    assert build_range_from_packed_activity(forged.view_of(), 20_000, 7, "all", .Harness, true) is .None
+    assert build_range_from_packed_activity(forged.view_of(), 20_000, 7, "all", .Model, true) is .None
+
+    let oc_idx = ActivityIndex {
+        models: ["opencode/m"],
+        rows: [ActivityRow {
+            harness_id: 5u8,
+            kind: ROW_KIND_BOTH,
+            starts: 1u8,
+            model_id: 0u32,
+            day_num: 20_000,
+            messages: 2,
+            tokens: 500,
+            cost: 0.05,
+        }],
+    }
+    let oc_buf = std.buf.new<u8>()
+    assert pack_activity_index_compact(oc_idx, mut oc_buf)
+    assert build_range_from_packed_activity(oc_buf.view_of(), 20_000, 7, "all", .Harness, false) is .None
+    assert build_range_from_packed_activity(oc_buf.view_of(), 20_000, 7, "all", .Model, false) is .None
+    assert build_range_from_packed_activity(oc_buf.view_of(), 20_000, 7, "all", .Harness, true) is .Some(_)
+
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let p = "/cache/oc-check.bin"
+        save_activity_snapshot_at(p, 19_636, .None, .None, "utc", "psig", [], oc_idx, ActivityDepsDigest {})
+        assert prepare_activity_snapshot(p, "utc", 19_636, "/home/u", 20_000, 7, "all", .Harness) is .None
+        let oc_deps = ActivityDepsDigest { opencode: KeysDigest { count: 1, h1: 1, h2: 2 } }
+        let p2 = "/cache/oc-ok.bin"
+        save_activity_snapshot_at(p2, 19_636, .None, .None, "utc", "psig", [], oc_idx, oc_deps)
+        assert prepare_activity_snapshot(p2, "utc", 19_636, "/home/u", 20_000, 7, "all", .Harness) is .Some(_)
+    }
+}
+
+test "symlink-consistent stat_regular_file detects target edits and dangling symlinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_symlink_test_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        std.sys.Fs.make_dir_all(base)?
+        let target = "${base}/real.jsonl"
+        let link = "${base}/link.jsonl"
+        let dangling = "${base}/dangling.jsonl"
+        std.sys.write_text(target, "{\"v\":1}\n")?
+        std.sys.Fs.symlink(target, link)?
+        std.sys.Fs.symlink("${base}/does_not_exist.jsonl", dangling)?
+
+        let (ok1, k1_opt) = stat_file_key(link)
+        assert ok1 && k1_opt is .Some(_)
+        let .Some(k1) = move k1_opt else { return }
+        assert k1.size == 8
+
+        // Editing the symlink target in-place MUST be observed through the symlink!
+        {
+            let fd = std.sys.Fs.open(target, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"v\":2,\"more\":true}\n")?
+        }
+        let (ok2, k2_opt) = stat_file_key(link)
+        assert ok2 && k2_opt is .Some(_)
+        let .Some(k2) = move k2_opt else { return }
+        assert k2.size > k1.size
+
+        // Dangling symlink cleanly resolves to .None (not an I/O error).
+        let (ok3, k3_opt) = stat_file_key(dangling)
+        assert ok3 && k3_opt is .None
+    }
+}
+
+test "v4 Codex rollouts per-dir fast path, partial fallback, in-place leaf edits, traces/none invalidation, and arena checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_ro_v4_test_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let dir_aged = "${base}/.codex/sessions/2025/01"
+        let dir_other = "${base}/.codex/sessions/2026/02"
+        let dir_missing = "${base}/.codex/sessions/2024/03"
+        let traces_dir = "${base}/traces/codex/sessions"
+        std.sys.Fs.make_dir_all(dir_aged)?
+        std.sys.Fs.make_dir_all(dir_other)?
+        std.sys.Fs.make_dir_all(traces_dir)?
+
+        let live_a = "${dir_aged}/rollout-a.jsonl"
+        let live_a_zst = "${live_a}.zst"
+        let live_b = "${dir_other}/rollout-b.jsonl"
+        let live_b_zst = "${live_b}.zst"
+        let live_c = "${dir_missing}/rollout-c.jsonl"
+        let arch_c_zst = "${traces_dir}/rollout-c.jsonl.zst"
+        let live_d = "${dir_aged}/rollout-d.jsonl"
+
+        std.sys.write_text(live_a_zst, "zst-a")?
+        std.sys.write_text(live_b_zst, "zst-b")?
+        std.sys.write_text(arch_c_zst, "zst-c")?
+
+        let (_, ka_opt) = stat_file_key(live_a_zst)
+        let (_, kb_opt) = stat_file_key(live_b_zst)
+        let (_, kc_opt) = stat_file_key(arch_c_zst)
+        let .Some(ka) = move ka_opt else { assert false; return }
+        let .Some(kb) = move kb_opt else { assert false; return }
+        let .Some(kc) = move kc_opt else { assert false; return }
+
+        let rdeps: [ActivityRolloutDep; 4] = [
+            ActivityRolloutDep { source: live_a.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: ka.mtime_ns, size: ka.size },
+            ActivityRolloutDep { source: live_b.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: kb.mtime_ns, size: kb.size },
+            ActivityRolloutDep { source: live_c.clone(), kind: ROLLOUT_TRACES_ZST, mtime_ns: kc.mtime_ns, size: kc.size },
+            ActivityRolloutDep { source: live_d.clone(), kind: ROLLOUT_NONE, mtime_ns: 0, size: 0 },
+        ]
+        let apath = "${base}/cache/activity-v1.bin"
+        let future_now = std.sys.Clock.wall().ns + 5_000_000_000
+        save_activity_snapshot_at(
+            apath, 20_000, .Some(future_now), .Some(base.clone()), "utc", "psig", rdeps, ActivityIndex {}, ActivityDepsDigest {},
+        )
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 1. In-place edit on rollout-a.jsonl.zst leaves dir_aged stamp IDENTICAL (fast path!),
+        //    yet real per-leaf stat MUST invalidate immediately!
+        let st_before = stat_dir_stamp(dir_aged, true)
+        {
+            let fd = std.sys.Fs.open(live_a_zst, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "-edited")?
+        }
+        let st_after = stat_dir_stamp(dir_aged, true)
+        assert st_before is .Some(_) && st_before == st_after
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+
+        // Re-save with updated ka so we can test partial fallback & promotion.
+        let (_, ka2_opt) = stat_file_key(live_a_zst)
+        let .Some(ka2) = move ka2_opt else { assert false; return }
+        let rdeps2: [ActivityRolloutDep; 4] = [
+            ActivityRolloutDep { source: live_a.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: ka2.mtime_ns, size: ka2.size },
+            ActivityRolloutDep { source: live_b.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: kb.mtime_ns, size: kb.size },
+            ActivityRolloutDep { source: live_c.clone(), kind: ROLLOUT_TRACES_ZST, mtime_ns: kc.mtime_ns, size: kc.size },
+            ActivityRolloutDep { source: live_d.clone(), kind: ROLLOUT_NONE, mtime_ns: 0, size: 0 },
+        ]
+        let future_now2 = std.sys.Clock.wall().ns + 10_000_000_000
+        save_activity_snapshot_at(
+            apath, 20_000, .Some(future_now2), .Some(base.clone()), "utc", "psig", rdeps2, ActivityIndex {}, ActivityDepsDigest {},
+        )
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 2. Adding an unrelated file inside dir_other busts dir_other's stamp (partial per-dir
+        //    fallback to 3-path probe!), yet snapshot STILL validates because rollout-b.jsonl.zst
+        //    is unchanged and no rollout-b.jsonl shadows it!
+        std.sys.write_text("${dir_other}/unrelated.txt", "hi")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 3. Creating live rollout-b.jsonl in dir_other shadows rollout-b.jsonl.zst -> invalidates!
+        std.sys.write_text(live_b, "promoted-b")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+        std.sys.Fs.remove(live_b)?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 4. Creating previously missing dir_missing + live rollout-c.jsonl shadows ROLLOUT_TRACES_ZST -> invalidates!
+        std.sys.Fs.make_dir_all(dir_missing)?
+        std.sys.write_text(live_c, "promoted-c")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+        std.sys.Fs.remove_tree(dir_missing)?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 5. ROLLOUT_NONE invalidates when file appears in EITHER live parent dir OR traces!
+        std.sys.write_text("${traces_dir}/rollout-d.jsonl.zst", "appeared-in-traces")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+        std.sys.Fs.remove("${traces_dir}/rollout-d.jsonl.zst")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .Some(_)
+        std.sys.write_text(live_d, "appeared-live")?
+        assert prepare_activity_snapshot(apath, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+        std.sys.Fs.remove(live_d)?
+
+        // 6. Malformed rollout arena (invalid UTF-8 byte in dir arena with valid checksum) rejected!
+        let raw = std.sys.Fs.read_regular_bounded(apath, 1_048_576)?
+        let frame = raw.slice_mut(0, raw.len())
+        let flipped = false
+        for i in 0..frame.len - 12 {
+            if frame[i] == '2' && frame[i + 1] == '0' && frame[i + 2] == '2' && frame[i + 3] == '5' {
+                frame[i] = 0xffu8
+                flipped = true
+                break
+            }
+        }
+        assert flipped
+        let body_end = frame.len - 8
+        let csum = std.hash.wyhash(frame[..body_end], 0)
+        std.bytes.store_u64_le_slice(mut frame, body_end, csum)
+        let bad_ro_path = "${base}/cache/bad-ro-utf8.bin"
+        std.sys.Fs.write_atomic(bad_ro_path, raw.view_of())?
+        assert prepare_activity_snapshot(bad_ro_path, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+
+        // 7. run_start_ns TOCTOU rejection: dir modified after run_start_ns (or omitted .None)
+        //    is marked unfresh so verify runs the 3-path probe and catches a newly created live file.
+        let dir_toctou = "${base}/.codex/sessions/2026/03"
+        std.sys.Fs.make_dir_all(dir_toctou)?
+        let live_t = "${dir_toctou}/rollout-t.jsonl"
+        let live_t_zst = "${live_t}.zst"
+        std.sys.write_text(live_t_zst, "zst-t")?
+        let (_, kt_opt) = stat_file_key(live_t_zst)
+        let .Some(kt) = move kt_opt else { assert false; return }
+        let .Some(st_dir) = stat_dir_stamp(dir_toctou, true) else { assert false; return }
+        let run_start_before_mod = st_dir.mtime_ns - 5_000_000_000
+        std.sys.write_text(live_t, "created-during-run")?
+        let t_deps: [ActivityRolloutDep; 1] = [ActivityRolloutDep {
+            source: live_t.clone(),
+            kind: ROLLOUT_LIVE_ZST,
+            mtime_ns: kt.mtime_ns,
+            size: kt.size,
+        }]
+        let apath_toctou = "${base}/cache/toctou.bin"
+        save_activity_snapshot_at(
+            apath_toctou, 20_000, .Some(run_start_before_mod), .Some(base.clone()),
+            "utc", "psig", t_deps, ActivityIndex {}, ActivityDepsDigest {},
+        )
+        assert prepare_activity_snapshot(apath_toctou, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+        let apath_none = "${base}/cache/toctou-none.bin"
+        save_activity_snapshot_at(
+            apath_none, 20_000, .None, .None, "utc", "psig", t_deps, ActivityIndex {}, ActivityDepsDigest {},
+        )
+        assert prepare_activity_snapshot(apath_none, "utc", 20_000, base, 20_364, 7, "all", .Harness) is .None
+    }
+}
+
+test "v3 flat-arena dir cache digest helpers match full discovery bit-for-bit across dedup and symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_dir_v3_digest_test_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let live_root = "${base}/live"
+        let trace_root = "${base}/traces"
+        std.sys.Fs.make_dir_all("${live_root}/p1")?
+        std.sys.Fs.make_dir_all("${trace_root}/p1")?
+        // Same stem in live (.jsonl) and traces (.jsonl.zst) -> live wins; distinct stems both kept.
+        std.sys.write_text("${live_root}/p1/shared.jsonl", "{}\n")?
+        std.sys.write_text("${live_root}/p1/only_live.jsonl", "{}\n")?
+        std.sys.write_text("${trace_root}/p1/shared.jsonl.zst", "zst")?
+        std.sys.write_text("${trace_root}/p1/only_trace.jsonl.zst", "zst2")?
+
+        let roots: [str; 2] = [live_root.clone(), trace_root.clone()]
+        let tz = time.TimeZone.utc()
+        let cpath = "${base}/cache/pi-dirs-v1.bin"
+        let future_now = std.sys.Clock.wall().ns + 5_000_000_000
+
+        // Cold run populates v3 dir cache.
+        let (ok1, files1) = discover_sessions_cached(roots, tz, -100_000, future_now, .Some(cpath.clone()))
+        assert ok1 && files1.len() == 3
+        let d_cold = file_keys_digest(files1.view_of())
+
+        // Warm hit via full discovery AND warm hit via zero-path-alloc digest helper MUST match bit-for-bit!
+        let (ok2, files2) = discover_sessions_cached(roots, tz, -100_000, future_now, .Some(cpath.clone()))
+        assert ok2 && file_keys_digest(files2.view_of()) == d_cold
+        let dig_opt = discover_sessions_cached_digest(roots, tz, -100_000, .Some(cpath.clone()))
+        assert dig_opt is .Some(_)
+        let .Some((ok_d, d_fast)) = dig_opt else { return }
+        assert ok_d && d_fast == d_cold
+
+        // Corrupt v3 dir cache returns .None from digest helper and falls back cleanly on full discovery.
+        std.sys.Fs.write_atomic(cpath, "ABDC\x03truncated")?
+        assert discover_sessions_cached_digest(roots, tz, -100_000, .Some(cpath.clone())) is .None
+        let (ok3, files3) = discover_sessions_cached(roots, tz, -100_000, future_now, .Some(cpath.clone()))
+        assert ok3 && file_keys_digest(files3.view_of()) == d_cold
+
+        // Antigravity v3 digest helper matches collect_antigravity_transcripts_cached bit-for-bit
+        // including multi-root dedup and symlinked transcript edit detection!
+        let agy_cpath = "${base}/cache/agy-dirs-v1.bin"
+        let agy_logs1 = "${base}/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs"
+        let agy_logs2 = "${base}/.gemini/antigravity/brain/conv-1/.system_generated/logs"
+        let agy_logs3 = "${base}/.gemini/antigravity/brain/conv-2/.system_generated/logs"
+        std.sys.Fs.make_dir_all(agy_logs1)?
+        std.sys.Fs.make_dir_all(agy_logs2)?
+        std.sys.Fs.make_dir_all(agy_logs3)?
+        let real_t1 = "${base}/real_t1.jsonl"
+        std.sys.write_text(real_t1, "{\"type\":\"USER_INPUT\"}\n")?
+        std.sys.Fs.symlink(real_t1, "${agy_logs1}/transcript_full.jsonl")?
+        std.sys.write_text("${agy_logs2}/transcript_full.jsonl", "{\"type\":\"USER_INPUT\",\"dup\":1}\n")?
+        std.sys.write_text("${agy_logs3}/transcript.jsonl", "{\"type\":\"USER_INPUT\",\"two\":1}\n")?
+
+        let (aok1, afiles1) = collect_antigravity_transcripts_cached(base, tz, -100_000, future_now, .Some(agy_cpath.clone()))
+        assert aok1 && afiles1.len() == 2
+        let ad_cold = file_keys_digest(afiles1.view_of())
+        let adig_opt = collect_antigravity_cached_digest(base, tz, -100_000, .Some(agy_cpath.clone()))
+        assert adig_opt is .Some(_)
+        let .Some((aok_d, ad_fast)) = adig_opt else { return }
+        assert aok_d && ad_fast == ad_cold
+
+        // Editing symlink target of Antigravity transcript MUST change the warm digest!
+        {
+            let fd = std.sys.Fs.open(real_t1, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":5}\n")?
+        }
+        let adig2_opt = collect_antigravity_cached_digest(base, tz, -100_000, .Some(agy_cpath.clone()))
+        assert adig2_opt is .Some(_)
+        let .Some((aok_d2, ad_fast2)) = adig2_opt else { return }
+        assert aok_d2 && ad_fast2 != ad_cold
+    }
+}
+
+test "v4 Codex rollouts detect dangling symlink target creation shadowing ROLLOUT_LIVE_ZST and ROLLOUT_NONE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let base = "/tmp/ab_blood_warm_dangling_ro_${pid}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let parent_dir = "${base}/.codex/sessions/2026/04"
+        let traces_dir = "${base}/traces/codex/sessions"
+        let external_dir = "${base}/external_targets"
+        std.sys.Fs.make_dir_all(parent_dir)?
+        std.sys.Fs.make_dir_all(traces_dir)?
+        std.sys.Fs.make_dir_all(external_dir)?
+
+        let live_link = "${parent_dir}/rollout-s.jsonl"
+        let live_zst = "${live_link}.zst"
+        let ext_live_target = "${external_dir}/promoted_live.jsonl"
+        std.sys.write_text(live_zst, "archived-zst-bytes")?
+        // Dangling symlink at higher-priority live path pointing outside parent_dir.
+        std.sys.Fs.symlink(ext_live_target, live_link)?
+
+        let none_src = "${parent_dir}/rollout-n.jsonl"
+        let traces_link = "${traces_dir}/rollout-n.jsonl.zst"
+        let ext_traces_target = "${external_dir}/appeared_traces.jsonl.zst"
+        std.sys.Fs.symlink(ext_traces_target, traces_link)?
+
+        let (_, kz_opt) = stat_file_key(live_zst)
+        let .Some(kz) = move kz_opt else { assert false; return }
+        let rdeps: [ActivityRolloutDep; 2] = [
+            ActivityRolloutDep { source: live_link.clone(), kind: ROLLOUT_LIVE_ZST, mtime_ns: kz.mtime_ns, size: kz.size },
+            ActivityRolloutDep { source: none_src.clone(), kind: ROLLOUT_NONE, mtime_ns: 0, size: 0 },
+        ]
+        let apath = "${base}/cache/activity-dangling.bin"
+        let future_run_start = std.sys.Clock.wall().ns + 5_000_000_000
+        save_activity_snapshot_at(
+            apath, 20_000, .Some(future_run_start), .Some(base.clone()),
+            "utc", "psig", rdeps, ActivityIndex {}, ActivityDepsDigest {},
+        )
+
+        // Before targets exist, warm prepare_checked_activity validates cleanly.
+        let .Some(chk1) = read_activity_file_checked(apath, "utc", 20_000) else { assert false; return }
+        assert prepare_checked_activity(chk1, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 1. Create external target of dangling `rollout-s.jsonl` symlink WITHOUT touching
+        //    parent_dir or rollout-s.jsonl.zst -> MUST invalidate warm snapshot!
+        let st_p_before = stat_dir_stamp(parent_dir, false)
+        std.sys.write_text(ext_live_target, "now-live-promoted")?
+        let st_p_after = stat_dir_stamp(parent_dir, false)
+        assert st_p_before is .Some(_) && st_p_before == st_p_after
+        let .Some(chk2) = read_activity_file_checked(apath, "utc", 20_000) else { assert false; return }
+        assert prepare_checked_activity(chk2, base, 20_364, 7, "all", .Harness) is .None
+
+        // Remove live target -> validates again.
+        std.sys.Fs.remove(ext_live_target)?
+        let .Some(chk3) = read_activity_file_checked(apath, "utc", 20_000) else { assert false; return }
+        assert prepare_checked_activity(chk3, base, 20_364, 7, "all", .Harness) is .Some(_)
+
+        // 2. Create external target of dangling `traces/codex/sessions/rollout-n.jsonl.zst`
+        //    symlink WITHOUT touching traces_dir -> MUST invalidate ROLLOUT_NONE!
+        let st_t_before = stat_dir_stamp(traces_dir, false)
+        std.sys.write_text(ext_traces_target, "appeared-via-dangling-symlink")?
+        let st_t_after = stat_dir_stamp(traces_dir, false)
+        assert st_t_before is .Some(_) && st_t_before == st_t_after
+        let .Some(chk4) = read_activity_file_checked(apath, "utc", 20_000) else { assert false; return }
+        assert prepare_checked_activity(chk4, base, 20_364, 7, "all", .Harness) is .None
+    }
+}

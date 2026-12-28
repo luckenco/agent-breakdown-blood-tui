@@ -84,7 +84,7 @@ pub fn group_label(g: GroupMode) -> str {
 }
 
 /// Per-model metrics for a single day inside a session.
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct ModelDayStats {
     pub model: str
     pub messages: u64 = 0
@@ -93,7 +93,7 @@ pub struct ModelDayStats {
 }
 
 /// Activity on a single local calendar day (`day_num = std.time.days_from_civil(date)`).
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct DayActivity {
     pub day_num: i64
     pub messages: u64 = 0
@@ -103,7 +103,7 @@ pub struct DayActivity {
 }
 
 /// Normalized session record produced by any of the 6 harness parsers.
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct SessionData {
     pub harness: str
     pub start_day_num: i64

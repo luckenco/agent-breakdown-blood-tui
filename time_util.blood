@@ -137,6 +137,106 @@ pub fn parse_iso_to_ms(s: str) -> Option<i64> {
     parse_iso_to_ms_in_tz(s, time.TimeZone.utc())
 }
 
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn digit2(b: [u8], at: u64) -> i64 {
+    let c0 = b[at]
+    let c1 = b[at + 1]
+    if c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' { return -1 }
+    ((c0 - '0').to_i64() * 10) + (c1 - '0').to_i64()
+}
+
+@inline
+priv fn days_in_month_fast(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    31
+}
+
+/// Zero-allocation fast path for RFC 3339 timestamps from borrowed `[u8]` (avoids allocating
+/// 24-byte heap `str`s above Blood's 23-byte inline limit). Falls back to `parse_iso_to_ms_in_tz`
+/// for non-RFC3339, date-only, offsetless local, pre-1970, leap-second, or Unicode-whitespace inputs.
+pub fn parse_iso_bytes_to_ms_in_tz(raw: [u8], tz: time.TimeZone) -> Option<i64> {
+    let lo: u64 = 0
+    let hi: u64 = raw.len
+    while lo < hi && is_ascii_ws(raw[lo]) { lo += 1 }
+    while hi > lo && is_ascii_ws(raw[hi - 1]) { hi -= 1 }
+    let b = raw[lo..hi]
+    let n = b.len
+    if n < 10 { return .None }
+
+    if n >= 20 && b[4] == '-' && b[7] == '-' && (b[10] == 'T' || b[10] == 't') && b[13] == ':' && b[16] == ':' {
+        let y_hi = digit2(b, 0)
+        let y_lo = digit2(b, 2)
+        let month = digit2(b, 5)
+        let day = digit2(b, 8)
+        let hour = digit2(b, 11)
+        let minute = digit2(b, 14)
+        let second = digit2(b, 17)
+        if y_hi >= 0 && y_lo >= 0 && month >= 1 && month <= 12 && hour >= 0 && hour <= 23
+            && minute >= 0 && minute <= 59 && second >= 0 && second <= 59 {
+            let year = y_hi * 100 + y_lo
+            if year >= 1970 && day >= 1 && day <= days_in_month_fast(year, month) {
+                let pos: u64 = 19
+                let frac_ms: i64 = 0
+                let frac_ok = true
+                if pos < n && b[pos] == '.' {
+                    pos += 1
+                    let fstart = pos
+                    let mult: i64 = 100
+                    while pos < n {
+                        let c = b[pos]
+                        if c < '0' || c > '9' { break }
+                        if mult > 0 {
+                            frac_ms += (c - '0').to_i64() * mult
+                            mult /= 10
+                        }
+                        pos += 1
+                    }
+                    if pos == fstart { frac_ok = false }
+                }
+                if frac_ok && pos < n {
+                    let tz_ok = false
+                    let offset_secs: i64 = 0
+                    let tc = b[pos]
+                    if (tc == 'Z' || tc == 'z') && pos + 1 == n {
+                        tz_ok = true
+                    } else if (tc == '+' || tc == '-') && pos + 6 == n && b[pos + 3] == ':' {
+                        let oh = digit2(b, pos + 1)
+                        let om = digit2(b, pos + 4)
+                        if oh >= 0 && oh <= 23 && om >= 0 && om <= 59 {
+                            let off = oh * 3600 + om * 60
+                            offset_secs = if tc == '-' { -off } else { off }
+                            tz_ok = true
+                        }
+                    }
+                    if tz_ok {
+                        let days = std.time.days_from_civil(std.time.Date {
+                            year: year.to_i32(),
+                            month: std.time.Month(month.to_u8()),
+                            day: std.time.Day(day.to_u8()),
+                        })
+                        let total_secs = days * 86400 + hour * 3600 + minute * 60 + second - offset_secs
+                        if total_secs >= 0 && total_secs <= 8_000_000_000 {
+                            return .Some(total_secs * 1000 + frac_ms)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let s = std.text.from_utf8_slice(b) catch { std.Malformed => return .None }
+    parse_iso_to_ms_in_tz(s, tz)
+}
+
 priv fn parse_iso_fallback_ms(s: str, tz: time.TimeZone) -> Option<i64> {
     // Normalize space separator at index 10 to 'T'; detect whether a timezone designator is present.
     let buf = std.bytes.Bytes.with_capacity(s.len() + 1)

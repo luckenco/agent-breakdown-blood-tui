@@ -142,15 +142,17 @@ pub fn main() -> u8 {
             return write_stdout_checked(help_text())
         }
 
-        let ds = load_all_sessions(opts.sessions_dir, opts.no_cache)
-
         // `--once`, `--ascii`, or non-TTY stdin/stdout: print exact CLI text/ANSI breakdown and exit cleanly.
         let interactive_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
         if opts.once || opts.ascii_mode || !interactive_tty {
-            let ranges = build_all_ranges(ds.sessions.view_of(), ds.today_day_num, opts.harness_filter, opts.group_mode)
-            let out = render_cli_once_ascii(ranges, opts.range_idx, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
+            let range = load_cli_range(
+                opts.sessions_dir, opts.no_cache, RANGE_DAYS[opts.range_idx], opts.harness_filter, opts.group_mode,
+            )
+            let out = render_cli_once_ascii(range, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
             return write_stdout_checked(out)
         }
+
+        let ds = load_all_sessions(opts.sessions_dir, opts.no_cache)
 
         // Interactive full-screen native Blood pkg/tui application.
         let app_state = make_tui_state(

@@ -101,6 +101,73 @@ test "Pi parser handles model_change, subagent residuals, and cross-file entry d
     assert std.f64.abs(sessions[1].days[0].total_cost - 0.50) < 1e-9
 }
 
+test "larger Pi files cannot claim an earlier file's duplicate entry" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("TZ", "UTC")
+        std.sys.Fs.make_dir_all("/sessions")?
+        let header = "{\"type\":\"session\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n"
+        let msg = "{\"type\":\"message\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"id\":"
+        // Descending file sizes put b, c, a on the work queue.
+        std.sys.write_text("/sessions/a.jsonl", "${header}${msg}\"x\",\"usage\":{\"totalTokens\":7}}")?
+        std.sys.write_text("/sessions/b.jsonl", "${header}${msg}\"x\",\"usage\":{\"totalTokens\":9000}}")?
+        std.sys.write_text("/sessions/c.jsonl", "${header}${msg}\"y\",\"usage\":{\"totalTokens\":42}}")?
+        let ds = load_all_sessions(.Some("/sessions"), true)
+        assert ds.sessions.len() == 3
+        assert ds.sessions[0].days[0].tokens == 7
+        assert ds.sessions[1].days.is_empty()
+        assert ds.sessions[2].days[0].tokens == 42
+    }
+}
+
+test "Pi and OMP skip entire duplicate subagent spans but keep surrounding unkeyed activity" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let first = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"other","id":"a","timestamp":"2026-12-20T10:01:00Z"}
+        {"type":"message","id":"b","timestamp":"2026-12-20T10:02:00Z","usage":{"totalTokens":7}}
+        """
+    let second = """
+        {"type":"message","model":"early"}
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","model":"before","usage":{"totalTokens":11}}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","message":{"role":"toolResult","toolName":"subagent","model":"shell","details":{"results":[{"model":"child","messages":[{"usage":{"totalTokens":100}}],"usage":{"totalTokens":200}}]}}}
+        {"type":"message","id":"b","timestamp":"2026-12-20T10:02:00Z","usage":{"totalTokens":7}}
+        {"type":"message","model":"after","usage":{"totalTokens":13}}
+        """
+    for harness in ["pi", "omp"] {
+        let sessions = merge_pi_parsed_files([
+            parse_pi_bytes_events(harness, "first.jsonl", first, tz, cat),
+            parse_pi_bytes_events(harness, "second.jsonl", second, tz, cat),
+        ])
+        assert sessions.len() == 2 && sessions[0].days[0].tokens == 7
+        let s = sessions[1]
+        assert s.days.len() == 1 && s.days[0].messages == 2 && s.days[0].tokens == 24
+        assert s.models_used.len() == 3 && s.models_used[0] == "early"
+        assert s.models_used[1] == "before" && s.models_used[2] == "after"
+    }
+}
+
+test "Pi and OMP consume nested message fields in order and reject malformed skipped values" {
+    let doc = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","message":{"usage":{"input":999},"content":[{"text":"bad"},]}}
+        {"type":"message","message":{"usage":{"tokens":{"total":999,"extra":01}}}}
+        {"type":"message","message":{"usage":{"cost":{"total":999,"extra":false,}}}}
+        {"type":"message","message":{"content":[{"text":"ignored"}],"\\u0075sage":{"tokens":{"extra":{},"total_tokens":"45"},"cost":{"total":"0.5","other":null}},"model":"test","provider":"local"}}
+        {"type":"message","message":{"role":{},"timestamp":null,"usage":{"input":1e999,"output":"7","cacheRead":3,"cost":0.25}}}
+        """
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    for harness in ["pi", "omp"] {
+        let .Some(s) = parse_pi_bytes(harness, "sample.jsonl", doc, tz, cat) else { assert false; return }
+        assert s.days.len() == 1 && s.days[0].messages == 2
+        assert s.days[0].tokens == 55 && s.days[0].total_cost == 0.75
+        assert s.days[0].by_model[0].model == "local/test"
+    }
+}
+
 test "Antigravity parser computes uncached + cache_read + output tokens and fallback model" {
     let tz = time.TimeZone.utc()
     let cat = build_fallback_pricing()
@@ -187,6 +254,23 @@ test "Codex rollout scanner handles both plain and zstd-compressed streams" {
     assert se.total_tokens == 12000 && se.uncached == 2000 && se.cached == 8000 && se.output == 2000
 }
 
+test "Codex streaming keeps escaped usage keys across chunks and an unterminated last line" {
+    provide { std.sys.MemFs } {
+        let doc = std.bytes.Bytes.with_capacity(66000)
+        doc.push_str("{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":1}}}}\r\n\r\n")
+        doc.push_str("{\"text\":\"\\u001b[0m")
+        let prefix = "\",\"payload\":{\"info\":{\"total\\u00"
+        while doc.len() + prefix.len() < 65536 { doc.push_byte('x') }
+        doc.push_str(prefix)
+        doc.push_str("5Fto\\u006ben_usage\":{\"total_tokens\":42}}}}")
+        std.sys.Fs.write_atomic("/split.jsonl", doc.view_of())?
+        let (ok, split) = scan_codex_rollout_split("/split.jsonl")
+        assert ok
+        let .Some(sp) = split else { assert false; return }
+        assert sp.total_tokens == 42
+    }
+}
+
 test "Pi undated file still registers entry identities and pricing fingerprint changes on rate edit" {
     let tz = time.TimeZone.utc()
     let cat1 = build_fallback_pricing()
@@ -213,9 +297,13 @@ test "malformed JSON lines and trailing garbage are rejected completely without 
     let cat = build_fallback_pricing()
 
     // Truncated object, syntax error after valid fields, and trailing garbage
-    assert parse_strict_json_object("{") is .None
-    assert parse_strict_json_object("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\"") is .None
-    assert parse_strict_json_object("{\"type\":\"USER_INPUT\"} trailing") is .None
+    let accepted: u64 = 0
+    with_strict_json_object("{") { _ => accepted += 1 }
+    with_strict_json_object("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\"") { _ => accepted += 1 }
+    with_strict_json_object("{\"type\":\"USER_INPUT\"} trailing") { _ => accepted += 1 }
+    assert accepted == 0
+    with_strict_json_object(" \t{\"type\":\"USER_INPUT\"} \r") { _ => accepted += 1 }
+    assert accepted == 1
 
     // Antigravity: malformed lines contribute 0 turns, only the valid line counts
     let agy_lines: Vec<str> = [
@@ -231,6 +319,24 @@ test "malformed JSON lines and trailing garbage are rejected completely without 
     assert s.days.len() == 1
     assert s.days[0].messages == 1
     assert s.days[0].tokens == 150
+
+    // A bad suffix must not commit a message or reserve its identity before a valid retry.
+    let pi_doc = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","usage":{"totalTokens":999},"bad":[1,]}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","usage":{"totalTokens":12}}
+        {"type":"message","usage":{"totalTokens":888}} {}
+        """
+    let .Some(pi) = parse_pi_bytes("omp", "a.jsonl", pi_doc, tz, cat) else { assert false; return }
+    assert pi.days[0].messages == 1 && pi.days[0].tokens == 12
+
+    let claude_doc = """
+        {"type":"user","uuid":"u","timestamp":"2026-12-19T10:00:00Z","message":{"content":"ignore"}} junk
+        {"type":"user","uuid":"v","timestamp":"2026-12-20T10:00:00Z","message":{"content":"count"}}
+        """
+    let claude = parse_claude_bytes("s", claude_doc, tz, cat)
+    assert claude.users.len() == 1 && claude.users[0].u_key == "v"
+    assert day_num_to_key(claude.start_day_num) == "2026-12-20"
 
     // Codex: string total_tokens rejected; malformed line rejected
     let codex_bad = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":\"50000\",\"input_tokens\":50000}}}}\n{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":99999\n"
@@ -263,6 +369,50 @@ test "unicode-escaped JSON keys, offsetless local timestamps, and IEEE-754 prici
     assert pricing_catalog_fingerprint(c1) != pricing_catalog_fingerprint(c2)
 }
 
+test "warm discovery preserves nested project, trace and pricing precedence across leaf edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("BUN_INSTALL", "/bun")
+        std.sys.Env.Test.set("TZ", "UTC")
+        let root = "/home/u/.omp/agent/sessions"
+        let leaf = "${root}/a/nested/s.jsonl"
+        let trace = "/home/u/traces/omp/sessions"
+        let prices = "/bun/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+        std.sys.Fs.make_dir_all("${root}/z")?
+        std.sys.Fs.make_dir_all("${root}/a/nested")?
+        std.sys.Fs.make_dir_all(trace)?
+        std.sys.Fs.make_dir_all(prices)?
+        let msg = "{\"type\":\"session\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n{\"type\":\"message\",\"model\":\"custom\",\"usage\":{\"input\":"
+        std.sys.write_text("${trace}/s.jsonl", "${msg}5000000}}")?
+        std.sys.write_text("${root}/z/s.jsonl", "${msg}4000000}}")?
+        std.sys.write_text(leaf, "${msg}1000000}}")?
+        std.sys.write_text("${prices}/z.json", "{\"g\":{\"k\":{\"id\":\"custom\",\"cost\":{\"input\":9}}}}")?
+        let rate = "{\"g\":{\"k\":{\"id\":\"provider/custom\",\"cost\":{\"input\":"
+        std.sys.write_text("${prices}/a.json", "${rate}2}}}}")?
+
+        let cold = load_all_sessions(.None, false)
+        assert cold.sessions.len() == 1 && cold.sessions[0].days[0].total_cost == 2.0
+        // Same-size pricing edit, then same-size leaf edit with a new mtime.
+        std.sys.write_text("${prices}/a.json", "${rate}3}}}}")?
+        assert load_all_sessions(.None, false).sessions[0].days[0].total_cost == 3.0
+        std.sys.write_text(leaf, "${msg}2000000}}")?
+        std.sys.Fs.set_times(leaf, .Omit, .Now)?
+        assert load_all_sessions(.None, false).sessions[0].days[0].total_cost == 6.0
+
+        // Size alone must invalidate. Deletion promotes the next project, then the archive.
+        let stamp = std.sys.Fs.stat(leaf)?.modified
+        std.sys.write_text(leaf, "${msg}10000000}}")?
+        std.sys.Fs.set_times(leaf, .Omit, .At { value: stamp })?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 10000000
+        std.sys.Fs.remove(leaf)?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 4000000
+        std.sys.Fs.remove("${root}/z/s.jsonl")?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 5000000
+        std.sys.Fs.remove("${trace}/s.jsonl")?
+        assert load_all_sessions(.None, false).sessions.is_empty()
+    }
+}
+
 test "warm cache replays valid sessions, rejects partial cache JSON, and evicts failed reparses" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let tz = time.TimeZone.utc()
@@ -278,20 +428,23 @@ test "warm cache replays valid sessions, rejects partial cache JSON, and evicts 
 
         let cache = empty_cache_index("utc", "fp1")
         // Cold load caches valid session
-        let s1 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, cold_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s1 = load_antigravity_cached(cold_files.view_of(), tz, cat, mut cache)
         assert s1.len() == 1 && s1[0].days[0].tokens == 600
         assert cache.session_files.contains_str(fpath)
         cache.dirty = false
 
         // Warm load hits cache without marking dirty
-        let s2 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, warm_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s2 = load_antigravity_cached(warm_files.view_of(), tz, cat, mut cache)
         assert s2.len() == 1 && s2[0].days[0].tokens == 600
         assert !cache.dirty
 
         // Overwrite with corrupt zstd (different size -> cache miss + failed reparse)
         let bad_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
         std.sys.Fs.write(fpath, bad_bytes)?
-        let s3 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, changed_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s3 = load_antigravity_cached(changed_files.view_of(), tz, cat, mut cache)
         assert s3.is_empty()
         assert !cache.session_files.contains_str(fpath)
         assert cache.dirty
@@ -362,12 +515,12 @@ test "multi-model session shares normalize consistently and model-less dated ses
         models_used: ["openai/m1", "openai/m2"],
         days: [],
     }
-    let r_multi = build_all_ranges([multi], today, "all", .Model)
-    assert r_multi.r7.sessions == 1
-    let (entries, denom) = group_entries_for_kind(r_multi.r7, .Sessions)
+    let r_multi = build_range([multi], today, 7, "all", .Model)
+    assert r_multi.sessions == 1
+    let (entries, denom) = group_entries_for_kind(r_multi, .Sessions)
     assert entries.len() == 2
     assert denom == 2.0
-    let cli_multi = render_cli_once_ascii(r_multi, 0, 1, "all", .Model, 96)
+    let cli_multi = render_cli_once_ascii(r_multi, 1, "all", .Model, 96)
     assert cli_multi.contains("50%") && !cli_multi.contains("100%")
 
     // Model-less dated session: active day renders in OTHER_RGB (not EMPTY_CELL), CLI shows unattributed count
@@ -377,11 +530,11 @@ test "multi-model session shares normalize consistently and model-less dated ses
         models_used: [],
         days: [],
     }
-    let r_ml = build_all_ranges([modelless], today, "all", .Model)
-    let pal = choose_palette(r_ml.r7, .Sessions, .Model, 6)
-    let day_col = day_mixed_color(r_ml.r7.days[6], pal, .Sessions)
+    let r_ml = build_range([modelless], today, 7, "all", .Model)
+    let pal = choose_palette(r_ml, .Sessions, .Model, 6)
+    let day_col = day_mixed_color(r_ml.days[6], pal, .Sessions)
     assert day_col == OTHER_RGB && day_col != EMPTY_CELL
-    let cli_ml = render_cli_once_ascii(r_ml, 0, 1, "all", .Model, 96)
+    let cli_ml = render_cli_once_ascii(r_ml, 1, "all", .Model, 96)
     assert cli_ml.contains("sessions recorded, no model attribution")
     assert cli_ml.contains("unattributed")
 
@@ -402,18 +555,18 @@ test "multi-model session shares normalize consistently and model-less dated ses
             days: [],
         })
     }
-    let r_mix = build_all_ranges(mixed.view_of(), today, "all", .Model)
-    assert r_mix.r7.sessions == 10
-    let (mix_entries, mix_denom) = group_entries_for_kind(r_mix.r7, .Sessions)
+    let r_mix = build_range(mixed.view_of(), today, 7, "all", .Model)
+    assert r_mix.sessions == 10
+    let (mix_entries, mix_denom) = group_entries_for_kind(r_mix, .Sessions)
     assert mix_entries.len() == 1 && mix_denom == 10.0
-    let mix_pal = choose_palette(r_mix.r7, .Sessions, .Model, 6)
-    let segs = build_share_segments(r_mix.r7, mix_pal, .Sessions)
+    let mix_pal = choose_palette(r_mix, .Sessions, .Model, 6)
+    let segs = build_share_segments(r_mix, mix_pal, .Sessions)
     assert segs.len() == 2
     assert segs[0].weight == 1.0
     assert segs[1].weight == 9.0 && segs[1].color == OTHER_RGB && segs[1].label == "unattributed"
     let bar_px = allocate_bar_widths([segs[0].weight, segs[1].weight], 100, 4)
     assert bar_px.len() == 2 && bar_px[0] == 10 && bar_px[1] == 90
-    let cli_mix = render_cli_once_ascii(r_mix, 0, 1, "all", .Model, 96)
+    let cli_mix = render_cli_once_ascii(r_mix, 1, "all", .Model, 96)
     assert cli_mix.contains("10%") && cli_mix.contains("unattributed")
 }
 
@@ -468,11 +621,10 @@ test "Stage 1 pkg/tui TestApp smoke: draw, range/metric switch, drill-down, Esc 
 }
 
 test "disk cache round-trips and invalidates on mtime, size, tz, or pricing signature changes" {
-    provide { std.sys.MemFs } {
-        let cpath = "/cache/blood-cache.json"
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let cpath = "/cache/blood-cache.bin"
         let idx = empty_cache_index("3600:10:", "100:200")
         idx.session_files.insert("/tmp/a.jsonl", CachedSessionFile {
-            path: "/tmp/a.jsonl",
             mtime_ns: 123456,
             size: 789,
             valid: true,
@@ -492,6 +644,26 @@ test "disk cache round-trips and invalidates on mtime, size, tz, or pricing sign
         assert bad_tz.session_files.is_empty()
         let bad_price = load_cache_index(cpath, "3600:10:", "999:200")
         assert bad_price.session_files.is_empty()
+
+        // Neither a truncated frame nor a bit flip inside a record may yield a cache hit.
+        let bytes = std.sys.Fs.read_regular_bounded(cpath, 4096)?
+        std.sys.Fs.write_atomic(cpath, bytes.view_range(0, bytes.len() - 1))?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
+        let data = bytes.slice_mut(0, bytes.len())
+        data[32] = data[32] ^ 1u8
+        std.sys.Fs.write_atomic(cpath, bytes.view_of())?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
+
+        // Even with a valid checksum, an unfinished final section invalidates
+        // earlier sections, including the Antigravity entry.
+        let end = bytes.len() - 8
+        let frame = bytes.slice_mut(0, bytes.len())
+        frame[32] = frame[32] ^ 1u8
+        frame[end - 1] = 0x80u8
+        let checksum = std.hash.wyhash(frame[..end], 0)
+        std.bytes.store_u64_le_slice(mut frame, end, checksum)
+        std.sys.Fs.write_atomic(cpath, bytes.view_of())?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
 
         // File key comparison detects size or mtime changes
         let k1 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 100, size: 50 }]
@@ -727,14 +899,14 @@ test "B4 regression: zstd stream exceeding aggregate output cap returns false" {
 }
 
 test "B5 regression: valid-header incomplete cache JSON is rejected instead of returning empty hit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let cpath = "/cache/incomplete.json"
         let _ = std.sys.Fs.make_dir_all("/cache") catch { std.sys.IoError { .. } => {} }
         // Header + pi_deps present, but pi_sessions omitted!
         let incomplete = "{\"version\":5,\"tz_sig\":\"0:0:\",\"pricing_sig\":\"1:2\",\"pi_deps\":[{\"path\":\"/p\",\"mtime_ns\":1,\"size\":2}]}"
         std.sys.Fs.write_atomic(cpath, incomplete)?
         let loaded = load_cache_index(cpath, "0:0:", "1:2")
-        assert loaded.pi_deps.is_empty()
+        assert loaded.pi.deps.is_empty()
     }
 }
 
@@ -787,7 +959,7 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     for i in 0..segs_cost.len() {
         assert segs_cost[i].label != "unattributed"
     }
-    let cli_cost = render_cli_once_ascii(ranges, 0, 3, "all", .Model, 96)
+    let cli_cost = render_cli_once_ascii(ranges.r7, 3, "all", .Model, 96)
     assert !cli_cost.contains("unattributed")
 
     // Exact u64 attribution above 2^53 (2^53 + 1 + 1 == total_tokens): zero phantom unattributed share!
@@ -798,7 +970,7 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     for i in 0..segs_tok.len() {
         assert segs_tok[i].label != "unattributed"
     }
-    let cli_tok = render_cli_once_ascii(ranges, 0, 0, "all", .Model, 96)
+    let cli_tok = render_cli_once_ascii(ranges.r7, 0, "all", .Model, 96)
     assert !cli_tok.contains("unattributed")
 
     // Exact U128 accumulation: 7 groups of 2^62 tokens (sum = 7*2^62 > u64::MAX) MUST preserve

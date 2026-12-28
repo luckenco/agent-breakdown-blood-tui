@@ -73,16 +73,28 @@ priv fn build_empty_range(num_days: i64, today_day_num: i64) -> RangeData {
 
 priv fn add_u64_map(mut m: Map<str, u64>, key: str, delta: u64) {
     if delta == 0 { return }
-    let idx = m.ensure(key.clone(), 0)
-    let vals = m.values_view_mut()
-    vals[idx] = sat_add_u64(vals[idx], delta)
+    match (try m.index_of_str(key)) {
+        .Ok(idx) => {
+            let vals = m.values_view_mut()
+            vals[idx] = sat_add_u64(vals[idx], delta)
+        }
+        .Err(_) => {
+            m.insert(key.clone(), delta)
+        }
+    }
 }
 
 priv fn add_f64_map(mut m: Map<str, f64>, key: str, delta: f64) {
     if !std.f64.is_finite(delta) || !(delta > 0.0) { return }
-    let idx = m.ensure(key.clone(), 0.0)
-    let vals = m.values_view_mut()
-    vals[idx] = add_finite_cost(vals[idx], delta)
+    match (try m.index_of_str(key)) {
+        .Ok(idx) => {
+            let vals = m.values_view_mut()
+            vals[idx] = add_finite_cost(vals[idx], delta)
+        }
+        .Err(_) => {
+            m.insert(key.clone(), delta)
+        }
+    }
 }
 
 priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData, group_mode: GroupMode) {
@@ -107,7 +119,7 @@ priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData
     }
 
     for i in 0..session.days.len() {
-        let act = session.days[i].clone()
+        let act = session.days[i]
         if act.day_num < range.start_day_num || act.day_num > end_day_num { continue }
         let di = (act.day_num - range.start_day_num).to_u64()
         range.total_messages = sat_add_u64(range.total_messages, act.messages)
@@ -134,7 +146,7 @@ priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData
             }
             .Model => {
                 for j in 0..act.by_model.len() {
-                    let bm = act.by_model[j].clone()
+                    let bm = act.by_model[j]
                     if bm.messages > 0 {
                         add_u64_map(mut range.days[di].messages_by_key, bm.model, bm.messages)
                         add_u64_map(mut range.group_messages, bm.model, bm.messages)
@@ -153,6 +165,752 @@ priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData
     }
 }
 
+pub const ROW_KIND_HARNESS: u8 = 0u8
+pub const ROW_KIND_MODEL: u8 = 1u8
+pub const ROW_KIND_BOTH: u8 = 2u8
+
+/// Compact order-preserving contribution row for the fast-path warm `ActivitySnapshot`.
+/// Preserves exact session-start and activity addition order (including `add_finite_cost` order,
+/// saturating counters, model-less sessions, and models without dated activity).
+@derive(Copy, bind.Pack)
+pub struct ActivityRow {
+    pub harness_id: u8
+    pub kind: u8
+    pub starts: u8
+    pub model_id: u32
+    pub day_num: i64
+    pub messages: u64
+    pub tokens: u64
+    pub cost: f64
+}
+
+@derive(bind.Pack)
+pub struct ActivityIndex {
+    pub models: Vec<str> = []
+    pub rows: Vec<ActivityRow> = []
+}
+
+pub fn harness_name_to_id(name: str) -> u8 {
+    if name == "pi" { return 0u8 }
+    if name == "codex" { return 1u8 }
+    if name == "antigravity" { return 2u8 }
+    if name == "claude" { return 3u8 }
+    if name == "omp" { return 4u8 }
+    if name == "opencode" { return 5u8 }
+    6u8
+}
+
+priv fn intern_model_id(
+    mut models: Vec<str>,
+    mut ids: Map<str, u32>,
+    mk: str,
+) -> u32 {
+    match (try ids.index_of_str(mk)) {
+        .Ok(idx) => ids.values_view()[idx]
+        .Err(_) => {
+            let id = models.len().to_u32()
+            models.push(mk.clone())
+            ids.insert(mk.clone(), id)
+            id
+        }
+    }
+}
+
+priv fn is_pure_single_model_session(s: SessionData) -> bool {
+    if s.models_used.len() != 1 { return false }
+    let only = s.models_used[0]
+    for i in 0..s.days.len() {
+        let act = s.days[i]
+        if act.by_model.len() != 1 { return false }
+        let bm = act.by_model[0]
+        if bm.model != only || bm.messages != act.messages || bm.tokens != act.tokens
+            || std.f64.to_bits(bm.cost) != std.f64.to_bits(act.total_cost) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn append_sessions_to_activity_index(
+    sessions: [SessionData],
+    mut models: Vec<str>,
+    mut ids: Map<str, u32>,
+    mut rows: Vec<ActivityRow>,
+) {
+    for s_i in 0..sessions.len {
+        let s = sessions[s_i]
+        let hid = harness_name_to_id(s.harness)
+        if hid >= 6u8 { continue }
+
+        if is_pure_single_model_session(s) {
+            let mid = intern_model_id(mut models, mut ids, s.models_used[0])
+            if s.days.len() == 1 && s.days[0].day_num == s.start_day_num {
+                let act = s.days[0]
+                rows.push(ActivityRow {
+                    harness_id: hid,
+                    kind: ROW_KIND_BOTH,
+                    starts: 1u8,
+                    model_id: mid,
+                    day_num: s.start_day_num,
+                    messages: act.messages,
+                    tokens: act.tokens,
+                    cost: act.total_cost,
+                })
+            } else {
+                rows.push(ActivityRow {
+                    harness_id: hid,
+                    kind: ROW_KIND_BOTH,
+                    starts: 1u8,
+                    model_id: mid,
+                    day_num: s.start_day_num,
+                    messages: 0,
+                    tokens: 0,
+                    cost: 0.0,
+                })
+                for i in 0..s.days.len() {
+                    let act = s.days[i]
+                    rows.push(ActivityRow {
+                        harness_id: hid,
+                        kind: ROW_KIND_BOTH,
+                        starts: 0u8,
+                        model_id: mid,
+                        day_num: act.day_num,
+                        messages: act.messages,
+                        tokens: act.tokens,
+                        cost: act.total_cost,
+                    })
+                }
+            }
+            continue
+        }
+
+        // General path: session start (total + each distinct model), then days (total + by_model).
+        rows.push(ActivityRow {
+            harness_id: hid,
+            kind: ROW_KIND_HARNESS,
+            starts: 1u8,
+            model_id: 0u32,
+            day_num: s.start_day_num,
+            messages: 0,
+            tokens: 0,
+            cost: 0.0,
+        })
+        for j in 0..s.models_used.len() {
+            let mid = intern_model_id(mut models, mut ids, s.models_used[j])
+            rows.push(ActivityRow {
+                harness_id: hid,
+                kind: ROW_KIND_MODEL,
+                starts: 1u8,
+                model_id: mid,
+                day_num: s.start_day_num,
+                messages: 0,
+                tokens: 0,
+                cost: 0.0,
+            })
+        }
+        for i in 0..s.days.len() {
+            let act = s.days[i]
+            rows.push(ActivityRow {
+                harness_id: hid,
+                kind: ROW_KIND_HARNESS,
+                starts: 0u8,
+                model_id: 0u32,
+                day_num: act.day_num,
+                messages: act.messages,
+                tokens: act.tokens,
+                cost: act.total_cost,
+            })
+            for j in 0..act.by_model.len() {
+                let bm = act.by_model[j]
+                let mid = intern_model_id(mut models, mut ids, bm.model)
+                rows.push(ActivityRow {
+                    harness_id: hid,
+                    kind: ROW_KIND_MODEL,
+                    starts: 0u8,
+                    model_id: mid,
+                    day_num: act.day_num,
+                    messages: bm.messages,
+                    tokens: bm.tokens,
+                    cost: bm.cost,
+                })
+            }
+        }
+    }
+}
+
+/// Build an order-preserving `ActivityIndex` from normalized `SessionData` records.
+pub fn build_activity_index(sessions: [SessionData]) -> ActivityIndex {
+    let models: Vec<str> = Vec.with_capacity(64)
+    let ids: Map<str, u32> = Map.with_capacity(64)
+    let rows: Vec<ActivityRow> = Vec.with_capacity(sessions.len * 2)
+    append_sessions_to_activity_index(sessions, mut models, mut ids, mut rows)
+    ActivityIndex { models: move models, rows: move rows }
+}
+
+/// Build an `ActivityIndex` directly from 6 read-only per-harness slices with zero cloning of
+/// `SessionData` and no temporary per-harness `ActivityIndex` / model-ID remapping.
+pub fn build_activity_index_from_6(
+    s0: [SessionData],
+    s1: [SessionData],
+    s2: [SessionData],
+    s3: [SessionData],
+    s4: [SessionData],
+    s5: [SessionData],
+) -> ActivityIndex {
+    let models: Vec<str> = Vec.with_capacity(64)
+    let ids: Map<str, u32> = Map.with_capacity(64)
+    let total_sessions = s0.len + s1.len + s2.len + s3.len + s4.len + s5.len
+    let rows: Vec<ActivityRow> = Vec.with_capacity(total_sessions * 2)
+    append_sessions_to_activity_index(s0, mut models, mut ids, mut rows)
+    append_sessions_to_activity_index(s1, mut models, mut ids, mut rows)
+    append_sessions_to_activity_index(s2, mut models, mut ids, mut rows)
+    append_sessions_to_activity_index(s3, mut models, mut ids, mut rows)
+    append_sessions_to_activity_index(s4, mut models, mut ids, mut rows)
+    append_sessions_to_activity_index(s5, mut models, mut ids, mut rows)
+    ActivityIndex { models: move models, rows: move rows }
+}
+
+priv fn harness_filter_mask(filter: str) -> [bool; 6] {
+    if filter == "all" { return [true, true, true, true, true, true] }
+    let mask: [bool; 6] = [false, false, false, false, false, false]
+    let parts = filter.split(",")
+    for i in 0..parts.len() {
+        let id = harness_name_to_id(parts[i])
+        if id < 6u8 { mask[id.to_u64()] = true }
+    }
+    mask
+}
+
+priv struct HarnessRangeAccum {
+    n_days: u64
+    d_sess: Vec<u64>
+    d_msg: Vec<u64>
+    d_tok: Vec<u64>
+    d_cost: Vec<f64>
+    d_ord_sess: Vec<u8>
+    d_ord_msg: Vec<u8>
+    d_ord_tok: Vec<u8>
+    d_ord_cost: Vec<u8>
+    d_len_sess: Vec<u8>
+    d_len_msg: Vec<u8>
+    d_len_tok: Vec<u8>
+    d_len_cost: Vec<u8>
+    d_seen_sess: Vec<u8>
+    d_seen_msg: Vec<u8>
+    d_seen_tok: Vec<u8>
+    d_seen_cost: Vec<u8>
+    g_sess: [u64; 6]
+    g_msg: [u64; 6]
+    g_tok: [u64; 6]
+    g_cost: [f64; 6]
+    ord_sess: Vec<u64>
+    ord_msg: Vec<u64>
+    ord_tok: Vec<u64>
+    ord_cost: Vec<u64>
+    seen_sess: [bool; 6]
+    seen_msg: [bool; 6]
+    seen_tok: [bool; 6]
+    seen_cost: [bool; 6]
+}
+
+priv fn HarnessRangeAccum.new(n_days: u64) -> HarnessRangeAccum {
+    let total_slots = n_days * 6u64
+    HarnessRangeAccum {
+        n_days,
+        d_sess: Vec.filled<u64>(total_slots, 0u64),
+        d_msg: Vec.filled<u64>(total_slots, 0u64),
+        d_tok: Vec.filled<u64>(total_slots, 0u64),
+        d_cost: Vec.filled<f64>(total_slots, 0.0),
+        d_ord_sess: Vec.filled<u8>(total_slots, 0u8),
+        d_ord_msg: Vec.filled<u8>(total_slots, 0u8),
+        d_ord_tok: Vec.filled<u8>(total_slots, 0u8),
+        d_ord_cost: Vec.filled<u8>(total_slots, 0u8),
+        d_len_sess: Vec.filled<u8>(n_days, 0u8),
+        d_len_msg: Vec.filled<u8>(n_days, 0u8),
+        d_len_tok: Vec.filled<u8>(n_days, 0u8),
+        d_len_cost: Vec.filled<u8>(n_days, 0u8),
+        d_seen_sess: Vec.filled<u8>(n_days, 0u8),
+        d_seen_msg: Vec.filled<u8>(n_days, 0u8),
+        d_seen_tok: Vec.filled<u8>(n_days, 0u8),
+        d_seen_cost: Vec.filled<u8>(n_days, 0u8),
+        g_sess: [0u64; 6],
+        g_msg: [0u64; 6],
+        g_tok: [0u64; 6],
+        g_cost: [0.0; 6],
+        ord_sess: Vec.with_capacity(6),
+        ord_msg: Vec.with_capacity(6),
+        ord_tok: Vec.with_capacity(6),
+        ord_cost: Vec.with_capacity(6),
+        seen_sess: [false; 6],
+        seen_msg: [false; 6],
+        seen_tok: [false; 6],
+        seen_cost: [false; 6],
+    }
+}
+
+@inline
+priv fn harness_accum_row(
+    mut range: RangeData,
+    mut acc: HarnessRangeAccum,
+    row: ActivityRow,
+    start_day: i64,
+    end_day: i64,
+    allowed: [bool; 6],
+) {
+    if row.kind == ROW_KIND_MODEL { return }
+    let h = row.harness_id.to_u64()
+    if h >= 6u64 || !allowed[h] { return }
+    if row.day_num < start_day || row.day_num > end_day { return }
+    let di = (row.day_num - start_day).to_u64()
+    let base = di * 6u64
+    let slot = base + h
+    let bit = (1u64 << h).to_u8()
+
+    if row.starts > 0u8 {
+        range.sessions = sat_add_u64(range.sessions, 1)
+        range.days[di].sessions = sat_add_u64(range.days[di].sessions, 1)
+        acc.d_sess[slot] = sat_add_u64(acc.d_sess[slot], 1)
+        if (acc.d_seen_sess[di] & bit) == 0u8 {
+            acc.d_seen_sess[di] = acc.d_seen_sess[di] | bit
+            let pos = acc.d_len_sess[di].to_u64()
+            acc.d_ord_sess[base + pos] = h.to_u8()
+            acc.d_len_sess[di] = (pos + 1).to_u8()
+        }
+        acc.g_sess[h] = sat_add_u64(acc.g_sess[h], 1)
+        if !acc.seen_sess[h] { acc.seen_sess[h] = true; acc.ord_sess.push(h) }
+    }
+    if row.messages > 0 {
+        range.total_messages = sat_add_u64(range.total_messages, row.messages)
+        range.days[di].messages = sat_add_u64(range.days[di].messages, row.messages)
+        acc.d_msg[slot] = sat_add_u64(acc.d_msg[slot], row.messages)
+        if (acc.d_seen_msg[di] & bit) == 0u8 {
+            acc.d_seen_msg[di] = acc.d_seen_msg[di] | bit
+            let pos = acc.d_len_msg[di].to_u64()
+            acc.d_ord_msg[base + pos] = h.to_u8()
+            acc.d_len_msg[di] = (pos + 1).to_u8()
+        }
+        acc.g_msg[h] = sat_add_u64(acc.g_msg[h], row.messages)
+        if !acc.seen_msg[h] { acc.seen_msg[h] = true; acc.ord_msg.push(h) }
+    }
+    if row.tokens > 0 {
+        range.total_tokens = sat_add_u64(range.total_tokens, row.tokens)
+        range.days[di].tokens = sat_add_u64(range.days[di].tokens, row.tokens)
+        acc.d_tok[slot] = sat_add_u64(acc.d_tok[slot], row.tokens)
+        if (acc.d_seen_tok[di] & bit) == 0u8 {
+            acc.d_seen_tok[di] = acc.d_seen_tok[di] | bit
+            let pos = acc.d_len_tok[di].to_u64()
+            acc.d_ord_tok[base + pos] = h.to_u8()
+            acc.d_len_tok[di] = (pos + 1).to_u8()
+        }
+        acc.g_tok[h] = sat_add_u64(acc.g_tok[h], row.tokens)
+        if !acc.seen_tok[h] { acc.seen_tok[h] = true; acc.ord_tok.push(h) }
+    }
+    if std.f64.is_finite(row.cost) && row.cost > 0.0 {
+        range.total_cost = add_finite_cost(range.total_cost, row.cost)
+        range.days[di].total_cost = add_finite_cost(range.days[di].total_cost, row.cost)
+        acc.d_cost[slot] = add_finite_cost(acc.d_cost[slot], row.cost)
+        if (acc.d_seen_cost[di] & bit) == 0u8 {
+            acc.d_seen_cost[di] = acc.d_seen_cost[di] | bit
+            let pos = acc.d_len_cost[di].to_u64()
+            acc.d_ord_cost[base + pos] = h.to_u8()
+            acc.d_len_cost[di] = (pos + 1).to_u8()
+        }
+        acc.g_cost[h] = add_finite_cost(acc.g_cost[h], row.cost)
+        if !acc.seen_cost[h] { acc.seen_cost[h] = true; acc.ord_cost.push(h) }
+    }
+}
+
+priv fn harness_accum_finish(mut range: RangeData, acc: HarnessRangeAccum) {
+    // Materialize group maps in exact first-seen encounter order.
+    for h in acc.ord_sess { range.group_sessions.insert(HARNESS_NAMES[h].clone(), acc.g_sess[h]) }
+    for h in acc.ord_msg { range.group_messages.insert(HARNESS_NAMES[h].clone(), acc.g_msg[h]) }
+    for h in acc.ord_tok { range.group_tokens.insert(HARNESS_NAMES[h].clone(), acc.g_tok[h]) }
+    for h in acc.ord_cost { range.group_cost.insert(HARNESS_NAMES[h].clone(), acc.g_cost[h]) }
+
+    // Materialize per-day harness maps in exact per-day encounter order (fixes #35.4).
+    for di in 0..acc.n_days {
+        let base = di * 6u64
+        let ns = acc.d_len_sess[di].to_u64()
+        for k in 0..ns {
+            let h = acc.d_ord_sess[base + k].to_u64()
+            range.days[di].sessions_by_key.insert(HARNESS_NAMES[h].clone(), acc.d_sess[base + h])
+        }
+        let nm = acc.d_len_msg[di].to_u64()
+        for k in 0..nm {
+            let h = acc.d_ord_msg[base + k].to_u64()
+            range.days[di].messages_by_key.insert(HARNESS_NAMES[h].clone(), acc.d_msg[base + h])
+        }
+        let nt = acc.d_len_tok[di].to_u64()
+        for k in 0..nt {
+            let h = acc.d_ord_tok[base + k].to_u64()
+            range.days[di].tokens_by_key.insert(HARNESS_NAMES[h].clone(), acc.d_tok[base + h])
+        }
+        let nc = acc.d_len_cost[di].to_u64()
+        for k in 0..nc {
+            let h = acc.d_ord_cost[base + k].to_u64()
+            range.days[di].cost_by_key.insert(HARNESS_NAMES[h].clone(), acc.d_cost[base + h])
+        }
+    }
+}
+
+priv struct ModelRangeAccum {
+    g_sess: Vec<u64>
+    g_msg: Vec<u64>
+    g_tok: Vec<u64>
+    g_cost: Vec<f64>
+    ord_sess: Vec<u64>
+    ord_msg: Vec<u64>
+    ord_tok: Vec<u64>
+    ord_cost: Vec<u64>
+    seen_sess: Vec<bool>
+    seen_msg: Vec<bool>
+    seen_tok: Vec<bool>
+    seen_cost: Vec<bool>
+}
+
+priv fn ModelRangeAccum.new(n_models: u64) -> ModelRangeAccum {
+    ModelRangeAccum {
+        g_sess: Vec.filled<u64>(n_models, 0u64),
+        g_msg: Vec.filled<u64>(n_models, 0u64),
+        g_tok: Vec.filled<u64>(n_models, 0u64),
+        g_cost: Vec.filled<f64>(n_models, 0.0),
+        ord_sess: Vec.with_capacity(n_models),
+        ord_msg: Vec.with_capacity(n_models),
+        ord_tok: Vec.with_capacity(n_models),
+        ord_cost: Vec.with_capacity(n_models),
+        seen_sess: Vec.filled<bool>(n_models, false),
+        seen_msg: Vec.filled<bool>(n_models, false),
+        seen_tok: Vec.filled<bool>(n_models, false),
+        seen_cost: Vec.filled<bool>(n_models, false),
+    }
+}
+
+@inline
+priv fn model_accum_row(
+    mut range: RangeData,
+    mut acc: ModelRangeAccum,
+    models: [str],
+    row: ActivityRow,
+    start_day: i64,
+    end_day: i64,
+    allowed: [bool; 6],
+) {
+    let h = row.harness_id.to_u64()
+    if h >= 6u64 || !allowed[h] { return }
+    if row.day_num < start_day || row.day_num > end_day { return }
+    let di = (row.day_num - start_day).to_u64()
+
+    if row.kind == ROW_KIND_HARNESS || row.kind == ROW_KIND_BOTH {
+        if row.starts > 0u8 {
+            range.sessions = sat_add_u64(range.sessions, 1)
+            range.days[di].sessions = sat_add_u64(range.days[di].sessions, 1)
+        }
+        if row.messages > 0 {
+            range.total_messages = sat_add_u64(range.total_messages, row.messages)
+            range.days[di].messages = sat_add_u64(range.days[di].messages, row.messages)
+        }
+        if row.tokens > 0 {
+            range.total_tokens = sat_add_u64(range.total_tokens, row.tokens)
+            range.days[di].tokens = sat_add_u64(range.days[di].tokens, row.tokens)
+        }
+        if std.f64.is_finite(row.cost) && row.cost > 0.0 {
+            range.total_cost = add_finite_cost(range.total_cost, row.cost)
+            range.days[di].total_cost = add_finite_cost(range.days[di].total_cost, row.cost)
+        }
+    }
+    if row.kind == ROW_KIND_MODEL || row.kind == ROW_KIND_BOTH {
+        let mid = row.model_id.to_u64()
+        let mk = models[mid]
+        if row.starts > 0u8 {
+            add_u64_map(mut range.days[di].sessions_by_key, mk, 1)
+            acc.g_sess[mid] = sat_add_u64(acc.g_sess[mid], 1)
+            if !acc.seen_sess[mid] { acc.seen_sess[mid] = true; acc.ord_sess.push(mid) }
+        }
+        if row.messages > 0 {
+            add_u64_map(mut range.days[di].messages_by_key, mk, row.messages)
+            acc.g_msg[mid] = sat_add_u64(acc.g_msg[mid], row.messages)
+            if !acc.seen_msg[mid] { acc.seen_msg[mid] = true; acc.ord_msg.push(mid) }
+        }
+        if row.tokens > 0 {
+            add_u64_map(mut range.days[di].tokens_by_key, mk, row.tokens)
+            acc.g_tok[mid] = sat_add_u64(acc.g_tok[mid], row.tokens)
+            if !acc.seen_tok[mid] { acc.seen_tok[mid] = true; acc.ord_tok.push(mid) }
+        }
+        if std.f64.is_finite(row.cost) && row.cost > 0.0 {
+            add_f64_map(mut range.days[di].cost_by_key, mk, row.cost)
+            acc.g_cost[mid] = add_finite_cost(acc.g_cost[mid], row.cost)
+            if !acc.seen_cost[mid] { acc.seen_cost[mid] = true; acc.ord_cost.push(mid) }
+        }
+    }
+}
+
+priv fn model_accum_finish(mut range: RangeData, acc: ModelRangeAccum, models: [str]) {
+    for mid in acc.ord_sess { range.group_sessions.insert(models[mid].clone(), acc.g_sess[mid]) }
+    for mid in acc.ord_msg { range.group_messages.insert(models[mid].clone(), acc.g_msg[mid]) }
+    for mid in acc.ord_tok { range.group_tokens.insert(models[mid].clone(), acc.g_tok[mid]) }
+    for mid in acc.ord_cost { range.group_cost.insert(models[mid].clone(), acc.g_cost[mid]) }
+}
+
+/// Zero-clone dense-index aggregation from `ActivityIndex`, preserving exact `f64` addition
+/// order, per-day and group encounter order, saturating counters, and unattributed semantics.
+pub fn build_range_from_activity(
+    activity: ActivityIndex,
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> RangeData {
+    let range = build_empty_range(num_days, today_day_num)
+    let start_day = range.start_day_num
+    let end_day = start_day + num_days - 1
+    let allowed = harness_filter_mask(harness_filter)
+    let n_days = num_days.to_u64()
+
+    match group_mode {
+        .Harness => {
+            let acc = HarnessRangeAccum.new(n_days)
+            for i in 0..activity.rows.len() {
+                harness_accum_row(mut range, mut acc, activity.rows[i], start_day, end_day, allowed)
+            }
+            harness_accum_finish(mut range, acc)
+        }
+        .Model => {
+            let acc = ModelRangeAccum.new(activity.models.len())
+            let models = activity.models.view_of()
+            for i in 0..activity.rows.len() {
+                model_accum_row(mut range, mut acc, models, activity.rows[i], start_day, end_day, allowed)
+            }
+            model_accum_finish(mut range, acc, models)
+        }
+    }
+    range
+}
+
+priv const I32_MIN_I64: i64 = -2_147_483_648
+priv const I32_MAX_I64: i64 = 2_147_483_647
+priv const U32_MAX_U64: u64 = 4_294_967_295u64
+
+/// Pack `ActivityIndex` into a compact little-endian binary payload:
+/// 1-byte flags + 4-byte `day_num` + optional `u16`/`u32` `model_id` (omitted on harness-only rows)
+/// + `u32`/`u64` counts + optional `f64` cost (~18B avg). Returns `false` if any row is invalid
+/// or its `day_num` falls outside `i32` (since `ms_to_local_day_num` always clamps well inside `i32`).
+pub fn pack_activity_index_compact(activity: ActivityIndex, mut out: buf<u8>) -> bool {
+    let n_models = activity.models.len()
+    let n_rows = activity.rows.len()
+    for i in 0..n_rows {
+        let row = activity.rows[i]
+        if !activity_row_valid(row, n_models) || row.day_num < I32_MIN_I64 || row.day_num > I32_MAX_I64 {
+            return false
+        }
+    }
+
+    let models_bytes: u64 = 0
+    for i in 0..n_models {
+        models_bytes += 4 + activity.models[i].len()
+    }
+    bind.put_le(mut out, n_models, 4)
+    bind.put_le(mut out, models_bytes, 4)
+    for i in 0..n_models {
+        let m = activity.models[i]
+        bind.put_le(mut out, m.len(), 4)
+        out.push_str(m)
+    }
+
+    bind.put_le(mut out, n_rows, 4)
+    let small_models = n_models <= 65_535u64
+    for i in 0..n_rows {
+        let row = activity.rows[i]
+        let cost_bits = std.f64.to_bits(row.cost)
+        let has_cost: u8 = if cost_bits != 0u64 { 1u8 } else { 0u8 }
+        let wide_counts: u8 = if row.messages > U32_MAX_U64 || row.tokens > U32_MAX_U64 { 1u8 } else { 0u8 }
+        let flags: u8 = (row.harness_id & 7u8)
+            | ((row.kind & 3u8) << 3u8)
+            | ((row.starts & 1u8) << 5u8)
+            | (has_cost << 6u8)
+            | (wide_counts << 7u8)
+        out.push(flags)
+        bind.put_le(mut out, row.day_num.to_i32().to_u32().to_u64(), 4)
+        if row.kind != ROW_KIND_HARNESS {
+            if small_models {
+                bind.put_le(mut out, row.model_id.to_u64(), 2)
+            } else {
+                bind.put_le(mut out, row.model_id.to_u64(), 4)
+            }
+        }
+        if wide_counts == 0u8 {
+            bind.put_le(mut out, row.messages, 4)
+            bind.put_le(mut out, row.tokens, 4)
+        } else {
+            bind.put_le(mut out, row.messages, 8)
+            bind.put_le(mut out, row.tokens, 8)
+        }
+        if has_cost != 0u8 {
+            bind.put_le(mut out, cost_bits, 8)
+        }
+    }
+    true
+}
+
+@inline
+priv fn read_packed_activity_row_compact(
+    bytes: [u8],
+    mut off: u64,
+    small_models: bool,
+) -> Option<ActivityRow> {
+    if off + 5 > bytes.len { return .None }
+    let flags = bytes[off]
+    let harness_id = flags & 7u8
+    let kind = (flags >> 3u8) & 3u8
+    let starts = (flags >> 5u8) & 1u8
+    let has_cost = (flags >> 6u8) & 1u8
+    let wide_counts = (flags >> 7u8) & 1u8
+    let day_num = std.bytes.load_u32_le(bytes, off + 1).to_i32().to_i64()
+    off += 5
+
+    let model_id: u32 = 0u32
+    if kind != ROW_KIND_HARNESS {
+        if small_models {
+            if off + 2 > bytes.len { return .None }
+            model_id = std.bytes.load_u16_le(bytes, off).to_u32()
+            off += 2
+        } else {
+            if off + 4 > bytes.len { return .None }
+            model_id = std.bytes.load_u32_le(bytes, off)
+            off += 4
+        }
+    }
+
+    let messages: u64 = 0
+    let tokens: u64 = 0
+    if wide_counts == 0u8 {
+        if off + 8 > bytes.len { return .None }
+        messages = std.bytes.load_u32_le(bytes, off).to_u64()
+        tokens = std.bytes.load_u32_le(bytes, off + 4).to_u64()
+        off += 8
+    } else {
+        if off + 16 > bytes.len { return .None }
+        messages = std.bytes.load_u64_le(bytes, off)
+        tokens = std.bytes.load_u64_le(bytes, off + 8)
+        off += 16
+    }
+
+    let cost: f64 = 0.0
+    if has_cost != 0u8 {
+        if off + 8 > bytes.len { return .None }
+        cost = std.f64.from_bits(std.bytes.load_u64_le(bytes, off))
+        off += 8
+    }
+    .Some(ActivityRow { harness_id, kind, starts, model_id, day_num, messages, tokens, cost })
+}
+
+@inline
+priv fn activity_row_valid(row: ActivityRow, n_models: u64) -> bool {
+    if row.harness_id >= 6u8 || row.starts > 1u8 { return false }
+    if !std.f64.is_finite(row.cost) { return false }
+    if row.kind == ROW_KIND_HARNESS {
+        return row.model_id == 0u32
+    }
+    if row.kind == ROW_KIND_MODEL || row.kind == ROW_KIND_BOTH {
+        return row.model_id.to_u64() < n_models
+    }
+    false
+}
+
+/// Decode all `n_models` UTF-8 model names for `.Model` mode with `n_models <= models_byte_len / 4`
+/// OOM guard and exact framing check.
+priv fn decode_models(
+    bytes: [u8],
+    n_models: u64,
+    rows_hdr: u64,
+) -> Option<Vec<str>> {
+    let models_byte_len = rows_hdr - 8u64
+    if n_models > models_byte_len / 4u64 { return .None }
+    let models: Vec<str> = Vec.with_capacity(n_models)
+    let pos: u64 = 8
+    for _ in 0..n_models {
+        if pos + 4 > rows_hdr { return .None }
+        let mlen = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4
+        if mlen > rows_hdr - pos { return .None }
+        let s = std.text.from_utf8_slice(bytes[pos..pos + mlen]) catch {
+            std.Malformed => return .None
+        }
+        models.push(s)
+        pos += mlen
+    }
+    if pos != rows_hdr { return .None }
+    .Some(move models)
+}
+
+/// Stream-decode a compact `ActivityIndex` payload directly into `RangeData` with zero
+/// `Vec<ActivityRow>` allocation, validating `n_models` bounds, finite costs, canonical
+/// `model_id`, exact framing, and `allow_opencode`.
+pub fn build_range_from_packed_activity(
+    bytes: [u8],
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+    allow_opencode: bool,
+) -> Option<RangeData> {
+    if bytes.len < 12 { return .None }
+    let n_models = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let models_byte_len = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if models_byte_len > bytes.len - 12 { return .None }
+    let rows_hdr = 8u64 + models_byte_len
+    let n_rows = std.bytes.load_u32_le(bytes, rows_hdr).to_u64()
+    let rows_start = rows_hdr + 4u64
+    if n_models > models_byte_len / 4u64 { return .None }
+
+    let models: Vec<str> = if group_mode is .Model {
+        let .Some(decoded) = decode_models(bytes, n_models, rows_hdr) else { return .None }
+        move decoded
+    } else {
+        []
+    }
+
+    let range = build_empty_range(num_days, today_day_num)
+    let start_day = range.start_day_num
+    let end_day = start_day + num_days - 1
+    let allowed = harness_filter_mask(harness_filter)
+    let n_days = num_days.to_u64()
+    let small_models = n_models <= 65_535u64
+    let off = rows_start
+
+    match group_mode {
+        .Harness => {
+            let acc = HarnessRangeAccum.new(n_days)
+            for _ in 0..n_rows {
+                let .Some(row) = read_packed_activity_row_compact(bytes, mut off, small_models) else {
+                    return .None
+                }
+                if !activity_row_valid(row, n_models) || (!allow_opencode && row.harness_id == 5u8) {
+                    return .None
+                }
+                harness_accum_row(mut range, mut acc, row, start_day, end_day, allowed)
+            }
+            if off != bytes.len { return .None }
+            harness_accum_finish(mut range, acc)
+        }
+        .Model => {
+            let acc = ModelRangeAccum.new(n_models)
+            let mview = models.view_of()
+            for _ in 0..n_rows {
+                let .Some(row) = read_packed_activity_row_compact(bytes, mut off, small_models) else {
+                    return .None
+                }
+                if !activity_row_valid(row, n_models) || (!allow_opencode && row.harness_id == 5u8) {
+                    return .None
+                }
+                model_accum_row(mut range, mut acc, mview, row, start_day, end_day, allowed)
+            }
+            if off != bytes.len { return .None }
+            model_accum_finish(mut range, acc, mview)
+        }
+    }
+    .Some(move range)
+}
+
 priv fn harness_allowed(filter: str, harness: str) -> bool {
     if filter == "all" { return true }
     let parts = filter.split(",")
@@ -160,6 +918,23 @@ priv fn harness_allowed(filter: str, harness: str) -> bool {
         if parts[i] == harness { return true }
     }
     false
+}
+
+/// A non-interactive snapshot only needs the selected tab. The TUI keeps all
+/// four ranges ready so switching tabs doesn't need to revisit the sessions.
+pub fn build_range(
+    sessions: [SessionData],
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> RangeData {
+    let range = build_empty_range(num_days, today_day_num)
+    for i in 0..sessions.len {
+        if !harness_allowed(harness_filter, sessions[i].harness) { continue }
+        accumulate_session_into_range(mut range, sessions[i], group_mode)
+    }
+    range
 }
 
 pub fn build_all_ranges(

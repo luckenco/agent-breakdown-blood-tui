@@ -1,6 +1,6 @@
 namespace agent_breakdown_blood_tui
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct PriceTier {
     pub input_tokens_above: f64
     pub input: f64
@@ -9,6 +9,7 @@ pub struct PriceTier {
     pub cache_write: f64
 }
 
+@derive(bind.Pack)
 pub struct PriceRate {
     pub input: f64
     pub output: f64
@@ -17,8 +18,27 @@ pub struct PriceRate {
     pub tiers: Vec<PriceTier> = []
 }
 
+@derive(bind.Pack)
 pub struct PricingCatalog {
     pub rates: Map<str, PriceRate>
+}
+
+priv const PRICING_CACHE_MAGIC: str = "ABPC"
+priv const PRICING_CACHE_VERSION: u8 = 1
+// Bump whenever fallback pricing rates or overlay resolution rules change.
+priv const PRICING_FALLBACK_VERSION: u64 = 1
+priv const PRICING_CACHE_MAX_BYTES: u64 = 16_777_216
+// No arbitrary small cap on pricing source JSON files; keep FIFO-safe regular-file reads.
+priv const PRICING_SOURCE_MAX_BYTES: u64 = std.sys.MAX_FILE_LEN - 1
+priv const PRICING_HASH_SEED2: u64 = 0x9e3779b97f4a7c15u64
+
+pub struct LazyPricing {
+    pub sig: str
+    pub complete: bool
+    pub resolved: bool
+    pub cat: PricingCatalog
+    priv cached_bytes: Vec<u8>
+    priv catalog_offset: u64
 }
 
 priv fn tier1(above: f64, input: f64, output: f64, cr: f64, cw: f64) -> Vec<PriceTier> {
@@ -177,8 +197,8 @@ priv fn parse_cost_obj(c: std.json.Cursor) -> Option<PriceRate> {
     .Some(PriceRate { input: inp, output: out, cache_read: cr, cache_write: cw, tiers: move tiers })
 }
 
-priv fn overlay_pricing_json(mut rates: Map<str, PriceRate>, bytes: [u8]) {
-    let .Some(root) = parse_strict_json_object(bytes) else { return }
+priv fn collect_pricing_rows(mut rows: Vec<(str, PriceRate)>, obj: std.json.Cursor) {
+    let root = obj
     while (root.next_field() catch { std.json.Bad { .. } => .None }) is .Some(gf) {
         let gk = gf.value.kind() catch { std.json.Bad { .. } => .Null }
         if !(gk is .Object) { continue }
@@ -199,25 +219,18 @@ priv fn overlay_pricing_json(mut rates: Map<str, PriceRate>, bytes: [u8]) {
             let .Some(raw_id) = id_opt else { continue }
             let .Some(rate) = rate_opt else { continue }
             let id = to_ascii_lower(raw_id)
-            if !rates.contains_str(id) {
-                rates.insert(id.clone(), rate.clone())
-            }
-            let last_slash: Option<u64> = .None
-            for i in 0..id.len() {
-                if id.byte(i) == '/' { last_slash = .Some(i) }
-            }
-            if last_slash is .Some(pos) {
+            if std.bytes.rfind_byte(id, '/') is .Some(pos) {
                 let bare = id[pos + 1..id.len()].clone()
-                if !rates.contains_str(bare) {
-                    rates.insert(bare, rate)
-                }
+                rows.push((id, rate.clone()))
+                rows.push((bare, rate))
+            } else {
+                rows.push((id, rate))
             }
         }
     }
 }
 
-pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std.sys.Env } {
-    let cat = build_fallback_pricing()
+pub fn pricing_data_dir(home: str) -> str needs { std.sys.Env } {
     let bun_root = match std.sys.Env.var("BUN_INSTALL") {
         .Some(v) if !v.is_empty() => v
         _ => {
@@ -228,26 +241,283 @@ pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std
             std.path.join(xdg, "bun")
         }
     }
-    let dir = "${bun_root}/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
-    if !fs_exists(dir) { return cat }
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return cat }
-    // Sort filenames deterministically for consistent overlay order.
-    let names: Vec<str> = []
-    for i in 0..entries.len() {
-        if entries[i].name.ends_with(".json") {
-            names.push(entries[i].name.clone())
+    "${bun_root}/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+}
+
+/// List sorted `.json` filenames in the pricing overlay directory.
+/// Returns `(dir_ok, names)`: genuine absence (`NotFound`/`NotDir`) returns `(true, [])`;
+/// unreadable directory returns `(false, [])` so callers never publish incomplete pricing cache.
+priv fn list_pricing_json_names(dir: str) -> (bool, Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir {
+                return (true, [])
+            }
+            return (false, [])
         }
+    }
+    let names: Vec<str> = []
+    for entry in move entries {
+        if entry.name.ends_with(".json") { names.push(entry.name) }
     }
     names.sort()
-    let buf = std.bytes.Bytes.with_capacity(65536)
-    for i in 0..names.len() {
-        buf.clear()
-        let full = std.path.join(dir, names[i])
-        let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
-        if ok {
-            overlay_pricing_json(mut cat.rates, buf.view_of())
+    (true, move names)
+}
+
+/// Compute a 128-bit length-framed content hash over fallback/parser version and sorted
+/// `(name, byte_len, wyhash_seed0, wyhash_seed2)` records.
+priv fn combine_pricing_source_hash(
+    names: [str],
+    file_hashes: [(bool, u64, u64, u64)],
+) -> (bool, u64, u64) {
+    let all_ok = true
+    let h_buf = std.bytes.Bytes.with_capacity(names.len * 40 + 16)
+    h_buf.push_u64_le(PRICING_FALLBACK_VERSION)
+    h_buf.push_u64_le(names.len)
+    for i in 0..names.len {
+        let (ok, blen, h1, h2) = file_hashes[i]
+        if !ok { all_ok = false }
+        let name = names[i]
+        h_buf.push_u64_le(name.len())
+        h_buf.push_str(name)
+        h_buf.push_u64_le(blen)
+        h_buf.push_u64_le(h1)
+        h_buf.push_u64_le(h2)
+    }
+    let v = h_buf.view_of()
+    (all_ok, std.hash.wyhash(v, 0), std.hash.wyhash(v, PRICING_HASH_SEED2))
+}
+
+priv struct PricingCacheHeader {
+    source_h1: u64
+    source_h2: u64
+    pricing_sig: str
+    catalog_offset: u64
+    raw: Vec<u8>
+}
+
+/// Read and checksum-verify `pricing-v1.bin` without unpacking `PricingCatalog` yet.
+priv fn load_pricing_cache_header(cache_path: str) -> Option<PricingCacheHeader> needs { std.sys.Fs } {
+    let raw_b = std.sys.Fs.read_regular_bounded(cache_path, PRICING_CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let raw = std.bytes.Bytes.into_vec(move raw_b)
+    let bytes = raw.view_of()
+    if bytes.len < 8 { return .None }
+    let body = bytes[..bytes.len - 8]
+    let parsed: Option<(u64, u64, str, u64)> = try {
+        let r = bind.reader_with_limit(body, PRICING_CACHE_MAX_BYTES)?
+        bind.expect_header(body, mut r, PRICING_CACHE_MAGIC, PRICING_CACHE_VERSION)?
+        if std.hash.wyhash(body, 0) != std.bytes.load_u64_le(bytes, body.len) {
+            fail std.Malformed { at: body.len }
+        }
+        let h1: u64 = bind.Pack.unpack(body, mut r)?
+        let h2: u64 = bind.Pack.unpack(body, mut r)?
+        let sig: str = bind.Pack.unpack(body, mut r)?
+        .Some((h1, h2, move sig, r.at))
+    } catch {
+        std.Malformed { .. } => .None
+        bind.TooLarge { .. } => .None
+    }
+    let .Some((source_h1, source_h2, pricing_sig, catalog_offset)) = move parsed else { return .None }
+    .Some(PricingCacheHeader { source_h1, source_h2, pricing_sig, catalog_offset, raw: move raw })
+}
+
+priv fn save_pricing_cache(
+    cache_path: str,
+    source_h1: u64,
+    source_h2: u64,
+    pricing_sig: str,
+    cat: PricingCatalog,
+) needs { std.sys.Fs } {
+    let encoded = std.buf.new<u8>()
+    encoded.push_str(PRICING_CACHE_MAGIC)
+    encoded.push(PRICING_CACHE_VERSION)
+    bind.Pack.pack(source_h1, mut encoded)
+    bind.Pack.pack(source_h2, mut encoded)
+    bind.Pack.pack(pricing_sig, mut encoded)
+    bind.Pack.pack(cat, mut encoded)
+    let checksum = std.hash.wyhash(encoded.view_of(), 0)
+    bind.put_le(mut encoded, checksum, 8)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { std.NotFound => .None }
+    if parent_opt is .Some(dir) {
+        let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+    }
+    let _ = std.sys.Fs.write_atomic(cache_path, encoded.view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Read, hash, and strictly JSON-parse every `.json` file in `dir` in a single parallel pass
+/// (the exact bytes hashed are the exact bytes parsed).
+priv fn read_hash_and_parse_pricing(
+    dir: str,
+    names: [str],
+) -> (bool, u64, u64, PricingCatalog) needs { std.sys.Fs, std.tasks.Tasks } {
+    let cat = build_fallback_pricing()
+    if names.len == 0 {
+        let (ok, h1, h2) = combine_pricing_source_hash([], [])
+        return (ok, h1, h2, move cat)
+    }
+    let overlays: Vec<(bool, u64, u64, u64, Vec<(str, PriceRate)>)> = std.tasks.par_map_dynamic(names, 2u64, { name =>
+        let rows: Vec<(str, PriceRate)> = []
+        let buf = std.sys.Fs.read_regular_bounded(std.path.join(dir, name), PRICING_SOURCE_MAX_BYTES) catch {
+            std.sys.IoError { .. } => return (false, 0u64, 0u64, 0u64, rows)
+        }
+        let v = buf.view_of()
+        let h1 = std.hash.wyhash(v, 0)
+        let h2 = std.hash.wyhash(v, PRICING_HASH_SEED2)
+        with_strict_json_object(v) { obj => collect_pricing_rows(mut rows, obj) }
+        (true, v.len, h1, h2, move rows)
+    })
+    let hashes: Vec<(bool, u64, u64, u64)> = Vec.with_capacity(overlays.len())
+    // First definition wins, including built-ins and bare-model aliases.
+    for item in move overlays {
+        let (ok, blen, h1, h2, rows) = move item
+        hashes.push((ok, blen, h1, h2))
+        for row in move rows {
+            let (id, rate) = move row
+            let _ = cat.rates.ensure(id, rate)
         }
     }
+    let (all_ok, sh1, sh2) = combine_pricing_source_hash(names, hashes.view_of())
+    (all_ok, sh1, sh2, move cat)
+}
+
+/// Fast content-hashed pricing loader operating on a pre-resolved overlay directory so it can
+/// run safely inside a worker `fork` (without calling `std.sys.Env`).
+pub fn load_pricing_lazy_from_dir(
+    dir: str,
+    cache_path: Option<str>,
+) -> LazyPricing needs { std.sys.Fs, std.tasks.Tasks } {
+    let (dir_ok, names) = list_pricing_json_names(dir)
+    if !dir_ok {
+        let cat = build_fallback_pricing()
+        let sig = pricing_catalog_fingerprint(cat)
+        return LazyPricing {
+            sig,
+            complete: false,
+            resolved: true,
+            cat: move cat,
+            cached_bytes: [],
+            catalog_offset: 0,
+        }
+    }
+
+    // Fast path: if `pricing-v1.bin` already exists, verify source content hash in parallel
+    // without JSON parsing or retaining file buffers.
+    if cache_path is .Some(cp) {
+        if load_pricing_cache_header(cp) is .Some(hdr) {
+            let hashes: Vec<(bool, u64, u64, u64)> = if names.is_empty() {
+                []
+            } else {
+                std.tasks.par_map_dynamic(names.view_of(), 2u64, { name =>
+                    let buf = std.sys.Fs.read_regular_bounded(std.path.join(dir, name), PRICING_SOURCE_MAX_BYTES) catch {
+                        std.sys.IoError { .. } => return (false, 0u64, 0u64, 0u64)
+                    }
+                    let v = buf.view_of()
+                    (true, v.len, std.hash.wyhash(v, 0), std.hash.wyhash(v, PRICING_HASH_SEED2))
+                })
+            }
+            let (all_ok, sh1, sh2) = combine_pricing_source_hash(names.view_of(), hashes.view_of())
+            if all_ok && sh1 == hdr.source_h1 && sh2 == hdr.source_h2 {
+                return LazyPricing {
+                    sig: move hdr.pricing_sig,
+                    complete: true,
+                    resolved: false,
+                    cat: PricingCatalog { rates: Map.new() },
+                    cached_bytes: move hdr.raw,
+                    catalog_offset: hdr.catalog_offset,
+                }
+            }
+        }
+    }
+
+    // Cold or cache miss: single-pass parallel read + hash + strict JSON parse on exact same bytes.
+    let (files_ok, sh1, sh2, cat) = read_hash_and_parse_pricing(dir, names.view_of())
+    let sig = pricing_catalog_fingerprint(cat)
+    if files_ok {
+        if cache_path is .Some(cp) {
+            save_pricing_cache(cp, sh1, sh2, sig, cat)
+        }
+    }
+    LazyPricing {
+        sig,
+        complete: files_ok,
+        resolved: true,
+        cat: move cat,
+        cached_bytes: [],
+        catalog_offset: 0,
+    }
+}
+
+pub fn load_pricing_lazy(
+    home: str,
+    cache_path: Option<str>,
+) -> LazyPricing needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    load_pricing_lazy_from_dir(pricing_data_dir(home), cache_path)
+}
+
+/// Materialize `lp.cat` on demand (only called when a harness misses the disk cache).
+/// If cached-catalog unpack fails, re-reads overlay sources and revalidates BOTH completeness
+/// and signature — marking `lp.complete = false` and updating `lp.sig` on any error or drift
+/// so callers never publish a mismatched catalog under a stale signature.
+pub fn LazyPricing.ensure_resolved_from_dir(
+    mut lp: LazyPricing,
+    dir: str,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if lp.resolved { return }
+    let bytes = lp.cached_bytes.view_of()
+    let unpacked: Option<PricingCatalog> = if bytes.len >= 8 && lp.catalog_offset <= bytes.len - 8 {
+        let body = bytes[..bytes.len - 8]
+        try {
+            let r = bind.reader_with_limit(body, PRICING_CACHE_MAX_BYTES)?
+            r.at = lp.catalog_offset
+            let cat: PricingCatalog = bind.Pack.unpack(body, mut r)?
+            bind.finished(body, r)?
+            .Some(move cat)
+        } catch {
+            std.Malformed { .. } => .None
+            bind.TooLarge { .. } => .None
+        }
+    } else {
+        .None
+    }
+    lp.cached_bytes.clear()
+    match move unpacked {
+        .Some(cat) => { lp.cat = move cat }
+        .None => {
+            let (dir_ok, names) = list_pricing_json_names(dir)
+            if dir_ok {
+                let (files_ok, _, _, cat) = read_hash_and_parse_pricing(dir, names.view_of())
+                let new_sig = pricing_catalog_fingerprint(cat)
+                if !files_ok || new_sig != lp.sig {
+                    lp.complete = false
+                    lp.sig = new_sig
+                }
+                lp.cat = move cat
+            } else {
+                let cat = build_fallback_pricing()
+                lp.complete = false
+                lp.sig = pricing_catalog_fingerprint(cat)
+                lp.cat = move cat
+            }
+        }
+    }
+    lp.resolved = true
+}
+
+pub fn LazyPricing.ensure_resolved(
+    mut lp: LazyPricing,
+    home: str,
+) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if lp.resolved { return }
+    lp.ensure_resolved_from_dir(pricing_data_dir(home))
+}
+
+pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let dir = pricing_data_dir(home)
+    let (dir_ok, names) = list_pricing_json_names(dir)
+    if !dir_ok { return build_fallback_pricing() }
+    let (_, _, _, cat) = read_hash_and_parse_pricing(dir, names.view_of())
     cat
 }
 
@@ -319,7 +589,8 @@ priv fn strip_model_suffixes(raw: str) -> str {
     s2
 }
 
-pub fn PricingCatalog.lookup(cat: PricingCatalog, model_key: str) -> Option<PriceRate> {
+/// Zero-clone index lookup into `cat.rates` for borrowed rate access and worker-local `PricingMemo`.
+pub fn PricingCatalog.lookup_index(cat: PricingCatalog, model_key: str) -> Option<u64> {
     if model_key.is_empty() { return .None }
     let lower_raw = to_ascii_lower(model_key)
     let lower = if lower_raw.starts_with("~") { lower_raw[1..lower_raw.len()].clone() } else { lower_raw }
@@ -345,28 +616,33 @@ pub fn PricingCatalog.lookup(cat: PricingCatalog, model_key: str) -> Option<Pric
     }
 
     for i in 0..candidates.len() {
-        let cand = candidates[i].clone()
-        if cat.rates.lookup_str(cand) is .Some(r) {
-            return .Some(r)
+        let cand = candidates[i]
+        if (try cat.rates.index_of_str(cand)) is .Ok(idx) {
+            return .Some(idx)
         }
         let stripped = strip_model_suffixes(cand)
-        if cat.rates.lookup_str(stripped) is .Some(r) {
-            return .Some(r)
+        if (try cat.rates.index_of_str(stripped)) is .Ok(idx) {
+            return .Some(idx)
         }
     }
     .None
 }
 
-pub fn estimate_api_cost(
-    cat: PricingCatalog,
-    model_key: str,
+pub fn PricingCatalog.lookup(cat: PricingCatalog, model_key: str) -> Option<PriceRate> {
+    match cat.lookup_index(model_key) {
+        .Some(idx) => .Some(cat.rates.values_view()[idx].clone())
+        .None => .None
+    }
+}
+
+pub fn estimate_api_cost_rate(
+    rate: PriceRate,
     uncached_input: f64,
     cache_read: f64,
     cache_write: f64,
     output: f64,
     allow_tiers: bool,
 ) -> f64 {
-    let .Some(rate) = cat.lookup(model_key) else { return 0.0 }
     let in_rate = rate.input
     let out_rate = rate.output
     let cr_rate = rate.cache_read
@@ -383,4 +659,38 @@ pub fn estimate_api_cost(
         }
     }
     (uncached_input * in_rate + cache_read * cr_rate + cache_write * cw_rate + output * out_rate) / 1_000_000.0
+}
+
+pub fn estimate_api_cost_at(
+    cat: PricingCatalog,
+    idx: u64,
+    uncached_input: f64,
+    cache_read: f64,
+    cache_write: f64,
+    output: f64,
+    allow_tiers: bool,
+) -> f64 {
+    let vals = cat.rates.values_view()
+    if idx >= vals.len { return 0.0 }
+    estimate_api_cost_rate(
+        vals[idx],
+        uncached_input,
+        cache_read,
+        cache_write,
+        output,
+        allow_tiers,
+    )
+}
+
+pub fn estimate_api_cost(
+    cat: PricingCatalog,
+    model_key: str,
+    uncached_input: f64,
+    cache_read: f64,
+    cache_write: f64,
+    output: f64,
+    allow_tiers: bool,
+) -> f64 {
+    let .Some(idx) = cat.lookup_index(model_key) else { return 0.0 }
+    estimate_api_cost_at(cat, idx, uncached_input, cache_read, cache_write, output, allow_tiers)
 }

@@ -81,16 +81,14 @@ priv fn col_header(col_kind: Metric, active_kind: Metric, label: str, width: u64
 }
 
 pub fn render_cli_once_ascii(
-    ranges: AllRanges,
-    range_idx: u64,
+    range: RangeData,
     mode_idx: u64,
     harness_filter: str,
     group_mode: GroupMode,
     term_cols: u64,
 ) -> str {
-    let days = RANGE_DAYS[range_idx]
+    let days = range.num_days
     let requested = metric_from_idx(mode_idx)
-    let range = ranges.get(range_idx)
     let metric = graph_metric_for_range(range, requested)
     let kind = metric.kind
     let palette = choose_palette(range, kind, group_mode, 6)

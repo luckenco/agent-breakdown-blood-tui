@@ -79,9 +79,6 @@ pub fn parse_opencode_harness(
                     })
                 }
 
-                let .Some(obj) = parse_strict_json_object(data_str) else { continue }
-                let cur = obj
-
                 let provider_id: Option<str> = .None
                 let model_id: Option<str> = .None
                 let in_tok: f64 = 0.0
@@ -91,7 +88,7 @@ pub fn parse_opencode_harness(
                 let tok_total: f64 = 0.0
                 let recorded_cost: f64 = 0.0
 
-                while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+                let valid = visit_json_fields(std.json.Cursor.new(data_str)) { f =>
                     if json_key_eq(f.key_raw, "providerID") {
                         provider_id = cursor_opt_str(f.value)
                     } else if json_key_eq(f.key_raw, "modelID") {
@@ -134,6 +131,7 @@ pub fn parse_opencode_harness(
                     }
                 }
 
+                if !valid { continue }
                 let prov = match provider_id { .Some(s) if !s.is_empty() => s, _ => "opencode" }
                 let mdl = match model_id { .Some(s) if !s.is_empty() => s, _ => "unknown" }
                 let mk = model_key_from_parts(.Some(prov), .Some(mdl)) ?? "opencode/unknown"

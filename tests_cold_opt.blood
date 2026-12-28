@@ -1,0 +1,467 @@
+namespace agent_breakdown_blood_tui
+
+test "CodexChunkScanner handles split escapes, split literals, split CRLF, EOF flush, and chronological order" {
+    let line1 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":100,\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":20}}}}"
+    let line2 = "{\"payload\":{\"info\":{\"total\\u005ftoken_usage\":{\"total_tokens\":250,\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":50}}}}"
+    let line3 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":999,\"bad\":}}}}"
+    let line4 = "{\"note\":\"\\u005f\",\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":400,\"input_tokens\":300,\"cached_input_tokens\":100,\"output_tokens\":100}}}}"
+    let full = "${line1}\r\n${line2}\r\n${line3}\n${line4}"
+    let bytes: [u8] = full
+
+    // 1. Whole-buffer feed (all lines in interior + unterminated line4 at EOF).
+    let lb1 = std.bytes.Bytes.new()
+    let sc1 = CodexChunkScanner {}
+    sc1.feed(bytes, mut lb1)
+    let (ok1, sp1_opt) = sc1.finish(lb1)
+    assert ok1
+    let .Some(sp1) = sp1_opt else { assert false; return }
+    assert sp1.total_tokens == 400 && sp1.uncached == 200 && sp1.cached == 100 && sp1.output == 100
+
+    // 2. 7-byte chunks split literal keys, \u005f escapes, and \r|\n pairs across boundaries.
+    let lb2 = std.bytes.Bytes.new()
+    let sc2 = CodexChunkScanner {}
+    let off: u64 = 0
+    while off < bytes.len {
+        let end = if off + 7 < bytes.len { off + 7 } else { bytes.len }
+        sc2.feed(bytes[off..end], mut lb2)
+        off = end
+    }
+    let (ok2, sp2_opt) = sc2.finish(lb2)
+    assert ok2
+    let .Some(sp2) = sp2_opt else { assert false; return }
+    assert sp2.total_tokens == 400 && sp2.uncached == 200 && sp2.cached == 100 && sp2.output == 100
+
+    // 3. Specifically split inside \u005f and between \r and \n, stopping after line2 (CRLF).
+    let pair = "${line1}\r\n${line2}\r\n"
+    let pbytes: [u8] = pair
+    let esc_at = std.bytes.find(pbytes, 0, pbytes.len, "\\u005f")
+    assert esc_at < pbytes.len
+    let lb3 = std.bytes.Bytes.new()
+    let sc3 = CodexChunkScanner {}
+    sc3.feed(pbytes[0..line1.len() + 1], mut lb3) // ends with '\r'
+    sc3.feed(pbytes[line1.len() + 1..esc_at + 3], mut lb3) // starts with '\n', ends inside "\u0"
+    sc3.feed(pbytes[esc_at + 3..pbytes.len], mut lb3)
+    let (ok3, sp3_opt) = sc3.finish(lb3)
+    assert ok3
+    let .Some(sp3) = sp3_opt else { assert false; return }
+    assert sp3.total_tokens == 250 && sp3.uncached == 150 && sp3.cached == 50 && sp3.output == 50
+}
+
+test "ScanScratch reuses zstd decoder cleanly across valid, corrupt, and output-capped archives" {
+    provide { std.sys.MemFs } {
+        let line_ok = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":321,\"input_tokens\":300,\"cached_input_tokens\":100,\"output_tokens\":21}}}}\n"
+        let b_ok: [u8] = line_ok
+        std.sys.Fs.write("/a.jsonl.zst", std.compress.zstd.compress(b_ok))?
+        std.sys.Fs.write("/corrupt.jsonl.zst", [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0xffu8, 0x00u8])?
+        std.sys.Fs.write("/empty.jsonl.zst", [])?
+        let line_ok2 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":654,\"input_tokens\":600,\"cached_input_tokens\":100,\"output_tokens\":54}}}}\n"
+        let b_ok2: [u8] = line_ok2
+        std.sys.Fs.write("/b.jsonl.zst", std.compress.zstd.compress(b_ok2))?
+
+        let scratch = ScanScratch.new()
+        let (ok_a, sp_a) = scan_codex_rollout_split_with("/a.jsonl.zst", mut scratch)
+        assert ok_a && sp_a is .Some(a) && a.total_tokens == 321
+
+        // Corrupt and empty zst must fail and leave scratch clean for subsequent reads.
+        let (ok_bad, sp_bad) = scan_codex_rollout_split_with("/corrupt.jsonl.zst", mut scratch)
+        assert !ok_bad && sp_bad is .None
+        let (ok_emp, sp_emp) = scan_codex_rollout_split_with("/empty.jsonl.zst", mut scratch)
+        assert !ok_emp && sp_emp is .None
+
+        // Next valid archive on the same scratch must succeed.
+        let (ok_b, sp_b) = scan_codex_rollout_split_with("/b.jsonl.zst", mut scratch)
+        assert ok_b && sp_b is .Some(b) && b.total_tokens == 654
+
+        // Tight output cap must reject both whole-frame and streaming paths.
+        let seen_lines: u64 = 0
+        let cap_ok = for_each_line_file_with("/b.jsonl.zst", 32, mut scratch) { _ =>
+            seen_lines += 1
+        }
+        assert !cap_ok
+
+        // Exact output cap matching decompressed length must succeed.
+        let exact_lines: u64 = 0
+        let exact_ok = for_each_line_file_with("/b.jsonl.zst", b_ok2.len, mut scratch) { _ =>
+            exact_lines += 1
+        }
+        assert exact_ok && exact_lines == 1
+    }
+}
+
+test "Pi single-pass pull handles details-before-role, duplicate message/details keys, and invalid trailing tokens" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    // 1. Subagent where `details` precedes `role`/`toolName` and `messages` precedes `model`/`provider`.
+    let doc1 = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","id":"sub-1","timestamp":"2026-12-20T10:01:00Z","message":{"details":{"results":[{"messages":[{"usage":{"input":60,"output":40,"totalTokens":100,"cost":0.10}}],"provider":"openai","model":"gpt-5","usage":{"totalTokens":150,"cost":0.15}}]},"role":"toolResult","toolName":"subagent","usage":{"totalTokens":200,"cost":0.20}}}
+        """
+    let .Some(s1) = parse_pi_bytes("pi", "sub.jsonl", doc1, tz, cat) else { assert false; return }
+    assert s1.days.len() == 1
+    // Parent toolResult (1 msg, 0 tok) + child msg (1 msg, 100 tok) + child residual (50 tok) + agg residual (50 tok)
+    assert s1.days[0].messages == 2 && s1.days[0].tokens == 200
+    assert s1.days[0].total_cost > 0.1999 && s1.days[0].total_cost < 0.2001
+
+    // 2. Duplicate `message` / `details` keys: first-match semantics for details.results, and invalid trailing token rejects entire line + ID.
+    let doc2 = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","id":"bad-1","timestamp":"2026-12-20T10:01:00Z","message":{"details":{"results":[{"provider":"openai","model":"gpt-5","messages":[{"usage":{"totalTokens":500}}]}]},"role":"toolResult","toolName":"subagent"}} trailing
+        {"type":"message","id":"bad-1","timestamp":"2026-12-20T10:01:00Z","message":{"role":"toolResult","toolName":"subagent","details":{"results":[{"provider":"openai","model":"gpt-5","messages":[{"usage":{"totalTokens":77}}]}]},"details":{"results":[{"provider":"openai","model":"gpt-5","messages":[{"usage":{"totalTokens":999}}]}]}}}
+        """
+    let .Some(s2) = parse_pi_bytes("pi", "dup.jsonl", doc2, tz, cat) else { assert false; return }
+    assert s2.days.len() == 1 && s2.days[0].messages == 2 && s2.days[0].tokens == 77
+
+    // 3. Escaped timestamp decodes to exact same dedup identity across files.
+    let f1 = parse_pi_bytes_events("pi", "f1.jsonl", "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"\\u0032026-12-20T10:01:00Z\",\"message\":{\"model\":\"gpt-5\",\"usage\":{\"totalTokens\":42}}}\n", tz, cat)
+    let f2 = parse_pi_bytes_events("pi", "f2.jsonl", "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"model\":\"gpt-5\",\"usage\":{\"totalTokens\":42}}}\n", tz, cat)
+    let merged = merge_pi_parsed_files([move f1, move f2])
+    assert merged.len() == 2 && merged[0].days[0].tokens == 42 && merged[1].days.is_empty()
+}
+
+test "Claude pull parser prefilter bypasses unicode escapes, handles meta-user usage, 1e999, and rejects malformed skipped fields" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = """
+        {"type":"progress","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"attachment","timestamp":"2026-12-20T10:00:01Z","blob":"skipped"}
+        {"type":"\\u0075ser","uuid":"u-esc","timestamp":"2026-12-20T10:00:02Z","\\u006dessage":{"content":"hello"}}
+        {"type":"user","isMeta":true,"timestamp":"2026-12-20T10:00:03Z","\\u006dessage":{"id":"m-meta","model":"claude-sonnet-4-5","\\u0075sage":{"input_tokens":1e999,"output_tokens":30}}}
+        {"type":"assistant","timestamp":"2026-12-20T10:00:04Z","message":{"id":"m-bad","model":"claude-sonnet-4-5","usage":{"input_tokens":999},"content":[{"type":"text","bad":01}]}}
+        """
+    let pf = parse_claude_bytes("s1", doc, tz, cat)
+    assert pf.valid && pf.users.len() == 1 && pf.users[0].u_key == "u-esc"
+    assert pf.assistants.len() == 1 && pf.assistants[0].msg_id == "m-meta" && pf.assistants[0].tokens == 30
+}
+
+test "Antigravity pull parser prefilter bypasses unicode escapes, keeps model-only fallback, and validates skipped fields" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = """
+        {"type":"GENERIC","created_at":"2026-12-21T08:00:00Z","payload":"ignored"}
+        {"type":"GENERIC","created_at":"2026-12-21T08:00:01Z","\\u006dodel":"gemini-4-neon"}
+        {"type":"\\u0055SER_INPUT","created_at":"2026-12-21T08:00:02Z"}
+        {"type":"\\u0050LANNER_RESPONSE","created_at":"2026-12-21T08:00:03Z","\\u0069nput_tokens":1e999,"output_tokens":120}
+        {"type":"PLANNER_RESPONSE","created_at":"2026-12-21T08:00:04Z","output_tokens":999,"bad":[1,]}
+        """
+    let .Some(s) = parse_antigravity_bytes(doc, tz, cat) else { assert false; return }
+    assert s.days.len() == 1 && s.days[0].messages == 2 && s.days[0].tokens == 120
+    assert s.models_used.len() == 1 && s.models_used[0] == "antigravity/gemini-4-neon"
+}
+
+test "parse_iso_bytes_to_ms_in_tz matches parse_iso_to_ms_in_tz across formats" {
+    let tz = time.TimeZone.utc()
+    let samples: [str; 8] = [
+        "2026-12-27T12:34:56.789Z",
+        "2026-12-27T12:34:56Z",
+        "2026-12-27T12:34:56.5Z",
+        "2026-12-27T12:34:56.123456789+05:30",
+        "2026-12-27T12:34:56-08:00",
+        "  2026-12-27  ",
+        "2026-12-27 12:34:56",
+        "1969-12-31T23:59:59.500Z",
+    ]
+    for i in 0..8u64 {
+        let s = samples[i]
+        let b: [u8] = s
+        assert parse_iso_bytes_to_ms_in_tz(b, tz) == parse_iso_to_ms_in_tz(s, tz)
+    }
+}
+
+test "Claude 0x0B vertical tab is non-blank human content matching str.trim()" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    // Vertical tab (0x0B) is NOT trimmed by std.text.is_ascii_space / str.trim().
+    let doc = """
+        {"type":"user","uuid":"u-vtab","timestamp":"2026-12-20T10:00:00Z","message":{"content":"\\u000b","model":"claude-sonnet-4-5","id":"should-not-emit-as-usage","usage":{"input_tokens":500,"output_tokens":100}}}
+        {"type":"user","uuid":"u-space","timestamp":"2026-12-20T10:00:01Z","message":{"content":"   \\t\\r\\n  ","model":"claude-sonnet-4-5","id":"m-space-usage","usage":{"input_tokens":50,"output_tokens":10}}}
+        """
+    let pf = parse_claude_bytes("s-vtab", doc, tz, cat)
+    assert pf.valid
+    assert pf.users.len() == 1 && pf.users[0].u_key == "u-vtab"
+    assert pf.assistants.len() == 1 && pf.assistants[0].msg_id == "m-space-usage" && pf.assistants[0].tokens == 60
+}
+
+test "Antigravity duplicate numeric key overflow overwrites prior value with 0.0 while non-numeric retains prior" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = """
+        {"type":"PLANNER_RESPONSE","created_at":"2026-12-21T08:00:00Z","model":"gemini-4-neon","input_tokens":100,"input_tokens":1e999,"output_tokens":25,"output_tokens":"bad"}
+        """
+    let .Some(s) = parse_antigravity_bytes(doc, tz, cat) else { assert false; return }
+    assert s.days.len() == 1 && s.days[0].messages == 1 && s.days[0].tokens == 25
+}
+
+test "Pi non-subagent large details avoids staging amplification and duplicate role flip still parses deferred details" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    // Build a non-subagent toolResult line with 500 nested results objects inside details.
+    let buf = std.bytes.Bytes.with_capacity(32768)
+    buf.push_str("{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n")
+    buf.push_str("{\"type\":\"message\",\"id\":\"ns-1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"bash\",\"details\":{\"results\":[")
+    for i in 0..500u64 {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("{\"provider\":\"openai\",\"model\":\"gpt-5\",\"messages\":[{\"usage\":{\"totalTokens\":10}}]}")
+    }
+    buf.push_str("]},\"usage\":{\"totalTokens\":99}}}\n")
+    // Also test a line where role initially is "user", then details appears, then duplicate role flips to toolResult/subagent.
+    buf.push_str("{\"type\":\"message\",\"id\":\"flip-1\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"message\":{\"role\":\"user\",\"details\":{\"results\":[{\"provider\":\"openai\",\"model\":\"gpt-5\",\"messages\":[{\"usage\":{\"totalTokens\":33}}]}]},\"role\":\"toolResult\",\"toolName\":\"subagent\"}}\n")
+    // Duplicate-role reversal: looks like subagent before huge details, then flips back to user (bounded staging, ignored).
+    buf.push_str("{\"type\":\"message\",\"id\":\"rev-1\",\"timestamp\":\"2026-12-20T10:03:00Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"subagent\",\"details\":{\"results\":[")
+    for i in 0..80u64 {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("{\"provider\":\"openai\",\"model\":\"gpt-5\",\"messages\":[{\"usage\":{\"totalTokens\":10}}]}")
+    }
+    buf.push_str("]},\"role\":\"user\",\"usage\":{\"totalTokens\":11}}}\n")
+    // Legitimate large subagent (>64 children) exceeding inline staging cap falls back cleanly to deferred full parse.
+    buf.push_str("{\"type\":\"message\",\"id\":\"bigsub-1\",\"timestamp\":\"2026-12-20T10:04:00Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"subagent\",\"details\":{\"results\":[")
+    for i in 0..70u64 {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str("{\"provider\":\"openai\",\"model\":\"gpt-5\",\"messages\":[{\"usage\":{\"totalTokens\":2}}]}")
+    }
+    buf.push_str("]}}}\n")
+    let .Some(s) = parse_pi_bytes("pi", "big-details.jsonl", buf.view_of(), tz, cat) else { assert false; return }
+    // ns-1: 1 msg + 99 tok; flip-1: 2 msgs + 33 tok; rev-1: 1 msg + 11 tok; bigsub-1: 1 parent + 70 child msgs + 140 tok.
+    assert s.days.len() == 1 && s.days[0].messages == 75 && s.days[0].tokens == 283
+}
+
+test "ScanScratch streams >8 MiB decompressed zstd via whole-frame fallback and reuses decoder cleanly" {
+    provide { std.sys.MemFs } {
+        // Build a ~8.5 MiB highly compressible payload (> SMALL_ZST_WHOLE_MAX_OUT = 8 MiB) that
+        // compresses well below SMALL_ZST_WHOLE_MAX_COMP (2 MiB) to exercise whole-frame -> streaming
+        // fallback + 2 MiB streaming Codex batch flush & EOF carry.
+        let big = std.bytes.Bytes.with_capacity(9_000_000)
+        let pad_line = "{\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n"
+        for _ in 0..80_000u64 {
+            big.push_str(pad_line)
+        }
+        big.push_str("{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":888,\"input_tokens\":800,\"cached_input_tokens\":200,\"output_tokens\":88}}}}\n")
+        let comp = std.compress.zstd.compress(big.view_of())
+        assert comp.len() < 2_097_152
+        std.sys.Fs.write("/big1.jsonl.zst", comp)?
+        std.sys.Fs.write("/big2.jsonl.zst", comp)?
+
+        let scratch = ScanScratch.new()
+        let (ok1, sp1) = scan_codex_rollout_split_with("/big1.jsonl.zst", mut scratch)
+        assert ok1 && sp1 is .Some(a) && a.total_tokens == 888 && a.uncached == 600
+
+        // Reuse the exact same scratch + streaming decoder on a second >8 MiB archive.
+        let (ok2, sp2) = scan_codex_rollout_split_with("/big2.jsonl.zst", mut scratch)
+        assert ok2 && sp2 is .Some(b) && b.total_tokens == 888 && b.output == 88
+
+        // Confirm true Vec allocation capacity was released after OutputTooLarge fallback.
+        assert scratch.zstd_out.cap() <= 524_288
+    }
+}
+
+test "CodexChunkScanner reverse interior scan falls back past malformed last hit to prior escaped hit" {
+    let l1 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":111,\"input_tokens\":100,\"output_tokens\":11}}}}"
+    let l2 = "{\"payload\":{\"info\":{\"total\\u005ftoken_usage\":{\"total_tokens\":222,\"input_tokens\":200,\"output_tokens\":22}}}}"
+    let l3 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":999,\"bad\":}}}}"
+    let l4 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":0}}}}"
+    let doc = "{\"first\":1}\n${l1}\n${l2}\n${l3}\n${l4}\n"
+    let lb = std.bytes.Bytes.new()
+    let sc = CodexChunkScanner {}
+    sc.feed(doc, mut lb)
+    let (ok, sp_opt) = sc.finish(lb)
+    assert ok
+    let .Some(sp) = sp_opt else { assert false; return }
+    assert sp.total_tokens == 222 && sp.output == 22
+}
+
+test "WeightedWorkQueue handles empty, singleton, descending weight schedule, and exact index restoration" {
+    provide { std.tasks.PoolTasks } {
+        // Empty queue
+        let q0 = WeightedWorkQueue.new(0) { _ => 0u64 }
+        assert q0.worker_count() == 0 && q0.claim() is .None
+        assert reassemble_indexed<u64>(0, []).is_empty()
+
+        // Singleton queue
+        let q1 = WeightedWorkQueue.new(1) { _ => 42u64 }
+        assert q1.worker_count() == 1
+        assert q1.claim() == .Some(0u64) && q1.claim() is .None
+
+        // Descending weight claim priority check (serial claims yield largest weights first).
+        let weights: [u64; 12] = [10, 500, 3, 900, 42, 700, 1, 800, 250, 600, 5, 999]
+        let q_ord = WeightedWorkQueue.new(12) { i => weights[i] }
+        let prev_w: u64 = std.u64.MAX
+        let claimed: u64 = 0
+        while q_ord.claim() is .Some(i) {
+            assert weights[i] <= prev_w
+            prev_w = weights[i]
+            claimed += 1
+        }
+        assert claimed == 12
+
+        // Parallel execution + exact original index restoration with per-worker ScanScratch.
+        let q = WeightedWorkQueue.new(12) { i => weights[i] }
+        let batches: Vec<Vec<(u64, u64)>> = std.tasks.run_workers(q.worker_count()) { _wid =>
+            let scratch = ScanScratch.new()
+            let local: Vec<(u64, u64)> = []
+            while q.claim() is .Some(i) {
+                scratch.line_buf.clear()
+                scratch.line_buf.push_u64(i)
+                local.push((i, i * 1000 + weights[i]))
+            }
+            local
+        }
+        let out = reassemble_indexed(12, move batches)
+        assert out.len() == 12
+        for i in 0..12u64 {
+            assert out[i] == i * 1000 + weights[i]
+        }
+    }
+}
+
+test "apply_opencode_refresh rejects non-empty sessions under empty dependency list" {
+    let cache = empty_cache_index("utc", "psig")
+    let sess = SessionData {
+        harness: "opencode",
+        start_day_num: 20_000,
+        models_used: ["opencode/m"],
+        days: [],
+    }
+    let partial = apply_opencode_refresh(true, [], true, [sess], 20_000, mut cache)
+    assert partial is .Some(recs) && recs.len() == 1
+    assert cache.opencode.sessions.is_empty() && cache.opencode_cutoff is .None
+}
+
+test "load_all_sessions does not persist cache-v1.bin when Antigravity read fails" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let conv = "/home/u/.gemini/antigravity-cli/brain/conv-corrupt"
+        std.sys.Fs.make_dir_all(conv)?
+        std.sys.Fs.write("${conv}/transcript_full.jsonl.zst", [0x01u8, 0x02u8, 0x03u8])?
+        let _ = load_all_sessions(.None, false)
+        assert !fs_exists(cache_file_path("/home/u"))
+    }
+}
+
+test "SIMD prefilters handle <38B/<33B short tails, ignore \\u001b, and match exact boundary positions" {
+    // 1. Codex SIMD reverse scanner: \u001b (terminal color) must NOT trigger JSON parse, short <38B chunks work.
+    let short_ok = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":77,\"input_tokens\":70,\"output_tokens\":7}}}}"
+    let ansi_line = "{\"out\":\"\\u001b[31mred\\u001b[0m\",\"x\":\"a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t\"}"
+    let doc = "{\"a\":1}\n${short_ok}\n${ansi_line}\n"
+    let lb = std.bytes.Bytes.new()
+    let sc = CodexChunkScanner {}
+    sc.feed(doc, mut lb)
+    let (ok, sp_opt) = sc.finish(lb)
+    assert ok && sp_opt is .Some(sp) && sp.total_tokens == 77
+
+    // Tiny <38B interior line containing \u005f and literal edge cases
+    assert rfind_codex_hit_simd("\\u001b", 6) is .None
+    assert rfind_codex_hit_simd("\\u005f", 6) == .Some(0u64)
+    assert rfind_codex_hit_simd("xx\"total_token_usage\"yy", 23) == .Some(2u64)
+
+    // 2. Agy SIMD prefilter <33B tails & \u001b rejection
+    assert !may_affect_agy_after_start("{\"type\":\"GENERIC\",\"x\":\"\\u001b\"}")
+    assert may_affect_agy_after_start("{\"model\":\"m\"}")
+    assert may_affect_agy_after_start("{\"type\":\"USER_INPUT\"}")
+    assert may_affect_agy_after_start("{\"output_tokens\":5}")
+    assert may_affect_agy_after_start("{\"x\":\"\\u0041\"}")
+    assert !may_affect_agy_after_start("short")
+
+    // 3. Claude SIMD prefilter <33B tails & \u001b rejection
+    assert !may_affect_claude_after_start("{\"type\":\"progress\",\"x\":\"\\u001b\"}")
+    assert !may_affect_claude_after_start("{\"message\":{}}")
+    assert may_affect_claude_after_start("{\"message\":{\"usage\":{}}}")
+    assert may_affect_claude_after_start("{\"type\":\"user\",\"message\":{}}")
+    assert may_affect_claude_after_start("{\"\\u006d\":1}")
+    assert !may_affect_claude_after_start("tiny")
+}
+
+test "ScanScratch public *_with parsers and PricingMemo.bind_sig are cross-catalog safe" {
+    provide { std.sys.MemFs } {
+        let tz = time.TimeZone.utc()
+        let m1: Map<str, PriceRate> = Map.new()
+        m1.insert("gpt-5", PriceRate { input: 10.0, output: 20.0, cache_read: 0.0, cache_write: 0.0 })
+        let cat1 = PricingCatalog { rates: move m1 }
+
+        let m2: Map<str, PriceRate> = Map.new()
+        m2.insert("other-model", PriceRate { input: 1.0, output: 1.0, cache_read: 0.0, cache_write: 0.0 })
+        m2.insert("gpt-5", PriceRate { input: 100.0, output: 200.0, cache_read: 0.0, cache_write: 0.0 })
+        let cat2 = PricingCatalog { rates: move m2 }
+
+        let pi_doc = "{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"provider\":\"openai\",\"model\":\"gpt-5\",\"usage\":{\"input\":1000000,\"output\":0}}}\n"
+        let pi_bytes: [u8] = pi_doc
+        let pv: Vec<u8> = []
+        for b in pi_bytes { pv.push(b) }
+        std.sys.Fs.write("/p.jsonl", pv)?
+
+        // Reusing the SAME ScanScratch across two different PricingCatalogs must reflect each catalog's exact rates.
+        let scratch = ScanScratch.new()
+        let (ok1, pf1) = parse_pi_file_events_with("pi", "/p.jsonl", tz, cat1, mut scratch)
+        let (ok2, pf2) = parse_pi_file_events_with("pi", "/p.jsonl", tz, cat2, mut scratch)
+        assert ok1 && ok2
+        let s1 = merge_pi_parsed_files([move pf1])
+        let s2 = merge_pi_parsed_files([move pf2])
+        assert s1[0].days[0].total_cost == 10.0
+        assert s2[0].days[0].total_cost == 100.0
+    }
+}
+
+test "Pi 1-slot model cache transitions across model_change, explicit models, blank models, and fallbacks" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"model_change","provider":"openai","modelId":"gpt-5"}
+        {"type":"message","id":"1","timestamp":"2026-12-20T10:01:00Z","message":{"usage":{"totalTokens":10}}}
+        {"type":"message","id":"2","timestamp":"2026-12-20T10:02:00Z","message":{"usage":{"totalTokens":20}}}
+        {"type":"message","id":"3","timestamp":"2026-12-20T10:03:00Z","message":{"provider":"anthropic","model":"claude-sonnet-4-5","usage":{"totalTokens":30}}}
+        {"type":"message","id":"4","timestamp":"2026-12-20T10:04:00Z","message":{"provider":"anthropic","model":"claude-sonnet-4-5","usage":{"totalTokens":40}}}
+        {"type":"message","id":"5","timestamp":"2026-12-20T10:05:00Z","message":{"model":"   ","modelId":"gpt-5-mini","usage":{"totalTokens":50}}}
+        {"type":"model_change","provider":"google","modelId":"gemini-2.5-pro"}
+        {"type":"message","id":"6","timestamp":"2026-12-20T10:06:00Z","message":{"usage":{"totalTokens":60}}}
+        """
+    let .Some(s) = parse_pi_bytes("pi", "mc.jsonl", doc, tz, cat) else { assert false; return }
+    assert s.days.len() == 1 && s.days[0].messages == 6 && s.days[0].tokens == 210
+    assert s.days[0].by_model.len() == 4
+    assert s.days[0].by_model[0].model == "openai/gpt-5" && s.days[0].by_model[0].tokens == 30
+    assert s.days[0].by_model[1].model == "anthropic/claude-sonnet-4-5" && s.days[0].by_model[1].tokens == 70
+    assert s.days[0].by_model[2].model == "gpt-5-mini" && s.days[0].by_model[2].tokens == 50
+    assert s.days[0].by_model[3].model == "google/gemini-2.5-pro" && s.days[0].by_model[3].tokens == 60
+}
+
+test "Pi handles oversized (>4 KiB) provider field cleanly and preserves parity" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let doc = std.bytes.Bytes.with_capacity(12_000)
+    doc.push_str("{\"type\":\"session\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n")
+    doc.push_str("{\"type\":\"message\",\"id\":\"1\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"message\":{\"provider\":\"")
+    for _ in 0..8_192u64 { doc.push_byte(' ') }
+    doc.push_str("\",\"model\":\"gpt-5\",\"usage\":{\"totalTokens\":10}}}\n")
+    doc.push_str("{\"type\":\"message\",\"id\":\"2\",\"timestamp\":\"2026-12-20T10:02:00Z\",\"message\":{\"provider\":\"openai\",\"model\":\"gpt-5\",\"usage\":{\"totalTokens\":25}}}\n")
+    let .Some(s) = parse_pi_bytes("pi", "big_field.jsonl", doc.view_of(), tz, cat) else { assert false; return }
+    assert s.days.len() == 1 && s.days[0].messages == 2 && s.days[0].tokens == 35
+    assert s.days[0].by_model.len() == 2
+    assert s.days[0].by_model[0].model == "gpt-5" && s.days[0].by_model[0].tokens == 10
+    assert s.days[0].by_model[1].model == "openai/gpt-5" && s.days[0].by_model[1].tokens == 25
+}
+
+test "LargeWfGate bounds concurrency, releases on success/error, and shrinks zstd_out" {
+    provide { std.sys.MemFs } {
+        let gate = LargeWfGate.default_pool()
+        let big = std.bytes.Bytes.with_capacity(5_500_000)
+        // Build pseudo-varied >256 KiB compressed / ~5.5 MiB uncompressed payload to trigger LargeWfGate.
+        for i in 0..48_000u64 {
+            big.push_str("{\"id\":")
+            big.push_str("${i}")
+            big.push_str(",\"pad\":\"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"}\n")
+        }
+        big.push_str("{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":777,\"input_tokens\":700,\"cached_input_tokens\":100,\"output_tokens\":77}}}}\n")
+        let comp = std.compress.zstd.compress(big.view_of())
+        std.sys.Fs.write("/gated.jsonl.zst", comp)?
+        std.sys.Fs.write("/gated_bad.jsonl.zst", [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0xffu8, 0x00u8])?
+
+        let scratch = ScanScratch.new()
+        let (ok, sp) = scan_codex_rollout_split_gated_with("/gated.jsonl.zst", mut scratch, gate)
+        assert ok && sp is .Some(v) && v.total_tokens == 777 && v.uncached == 600
+        assert gate.active_count() == 0
+        assert scratch.zstd_out.cap() <= 524_288 && scratch.chunk_buf.cap() <= 524_288
+
+        let (bad_ok, bad_sp) = scan_codex_rollout_split_gated_with("/gated_bad.jsonl.zst", mut scratch, gate)
+        assert !bad_ok && bad_sp is .None
+        assert gate.active_count() == 0
+    }
+}

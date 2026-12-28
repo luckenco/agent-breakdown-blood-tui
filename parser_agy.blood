@@ -13,75 +13,154 @@ pub fn collect_antigravity_transcripts(
     home: str,
     tz: time.TimeZone,
     start_cutoff_day: i64,
-) -> (bool, Vec<(str, FileEntryMeta)>) needs { std.sys.Fs } {
-    let traces = std.path.join(home, "traces")
-    let roots: [str; 4] = [
-        "${home}/.gemini/antigravity-cli/brain",
-        "${home}/.gemini/antigravity/brain",
-        "${traces}/antigravity-cli/transcripts",
-        "${traces}/antigravity/transcripts",
-    ]
-    let out: Vec<(str, FileEntryMeta)> = []
-    let seen_convs: Set<str> = Set.new()
-    let all_ok = true
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
+    collect_antigravity_transcripts_cached(home, tz, start_cutoff_day, 0, .None)
+}
 
-    for r in 0..4u64 {
-        let root = roots[r]
-        let (rok, rex) = fs_exists_checked(root)
-        if !rok {
-            all_ok = false
-            continue
+@inline
+priv fn agy_hit_at(line: [u8], i: u64) -> bool {
+    let b0 = line[i]
+    let b1 = line[i + 1]
+    if b0 == '\\' && b1 == 'u' {
+        return i + 6 <= line.len && line[i + 2] == '0' && line[i + 3] == '0'
+            && line[i + 4] >= '4' && line[i + 4] <= '7'
+    }
+    if b0 == '_' && b1 == 't' {
+        return i + 8 <= line.len && std.bytes.eq(line[i..i + 8], "_tokens\"")
+    }
+    if b0 == '"' {
+        if b1 == 'P' {
+            return i + 18 <= line.len && std.bytes.eq(line[i..i + 18], "\"PLANNER_RESPONSE\"")
         }
-        if !rex { continue }
-        let dirs = match (try std.sys.Fs.list(root)) {
-            .Ok(ds) => ds
-            .Err(e) => {
-                if !(e.kind is .NotFound || e.kind is .NotDir) { all_ok = false }
-                continue
-            }
+        if b1 == 'U' {
+            return i + 12 <= line.len && std.bytes.eq(line[i..i + 12], "\"USER_INPUT\"")
         }
-        for i in 0..dirs.len() {
-            if !(dirs[i].kind is .Dir) { continue }
-            let conv_id = dirs[i].name.clone()
-            let cands: [str; 4] = [
-                "${root}/${conv_id}/.system_generated/logs/transcript_full.jsonl",
-                "${root}/${conv_id}/.system_generated/logs/transcript.jsonl",
-                "${root}/${conv_id}/transcript_full.jsonl.zst",
-                "${root}/${conv_id}/transcript_full.jsonl",
-            ]
-            for c in 0..4u64 {
-                let cand = cands[c]
-                let (st_ok, st_opt) = stat_checked(cand)
-                if !st_ok {
-                    all_ok = false
-                    break
-                }
-                let .Some(st) = st_opt else { continue }
-                let day = timestamp_to_local_day_num(tz, st.modified)
-                if day >= start_cutoff_day {
-                    if seen_convs.insert(conv_id.clone()) {
-                        out.push((conv_id.clone(), FileEntryMeta {
-                            path: cand.clone(),
-                            mtime_ns: st.modified.ns,
-                            size: st.len,
-                        }))
-                    }
-                }
-                break
-            }
+        if b1 == 'm' {
+            return i + 7 <= line.len && std.bytes.eq(line[i..i + 7], "\"model\"")
         }
     }
-    (all_ok, move out)
+    false
+}
+
+/// Fused 1-pass `std.simd.u8x32` prefilter: once `started_ms` is established, a line can only
+/// affect output if it contains `"PLANNER_RESPONSE"`, `"USER_INPUT"`, `"model"`, `"_tokens\""`
+/// (covering `input_tokens`, `cache_read_tokens`, `output_tokens`), or `\u00[4-7]`.
+@overflow(wrap)
+priv fn may_affect_agy_after_start(line: [u8]) -> bool {
+    let n = line.len
+    if n < 6 { return false }
+    let lim = n - 5
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_u = std.simd.u8x32.splat('u')
+    let v_us = std.simd.u8x32.splat('_')
+    let v_t = std.simd.u8x32.splat('t')
+    let v_q = std.simd.u8x32.splat('"')
+    let v_P = std.simd.u8x32.splat('P')
+    let v_U = std.simd.u8x32.splat('U')
+    let v_m = std.simd.u8x32.splat('m')
+
+    let i: u64 = 0
+    while i + 32 <= lim {
+        let v0 = std.simd.u8x32.load(line, i)
+        let v1 = std.simd.u8x32.load(line, i + 1)
+        let m = (
+            ((v0 == v_bs) & (v1 == v_u))
+            | ((v0 == v_us) & (v1 == v_t))
+            | ((v0 == v_q) & ((v1 == v_P) | (v1 == v_U) | (v1 == v_m)))
+        ).bitmask()
+        if m != 0u32 {
+            let rem = m
+            while rem != 0u32 {
+                let lane = rem.trailing_zeros().to_u64()
+                if agy_hit_at(line, i + lane) { return true }
+                rem &= rem - 1u32
+            }
+        }
+        i += 32
+    }
+    while i < lim {
+        if agy_hit_at(line, i) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn read_agy_finite_number(mut p: std.json.Pull) -> Option<f64> fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Number) {
+        p.skip_value()?
+        return .None
+    }
+    let v = p.read_f64() catch {
+        std.json.Bad { .. } => {
+            p.skip_value()?
+            return .Some(0.0)
+        }
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .Some(0.0) }
+}
+
+priv fn read_agy_line_pull(
+    mut p: std.json.Pull,
+    tz: time.TimeZone,
+    mut str_scratch: std.bytes.Bytes,
+    mut turn_ms: Option<i64>,
+    mut raw_model: Option<str>,
+    mut in_tok: f64,
+    mut cache_tok: f64,
+    mut out_tok: f64,
+    mut is_user_or_planner: bool,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if json_key_eq(key, "created_at") {
+            if p.peek_kind()? is .Str {
+                let s = p.read_str_bytes(mut str_scratch)?
+                turn_ms = parse_iso_bytes_to_ms_in_tz(s, tz)
+            } else {
+                p.skip_value()?
+            }
+        } else if json_key_eq(key, "model") {
+            if p.peek_kind()? is .Str {
+                let s = p.read_str()?
+                let tr = s.trim()
+                if !tr.is_empty() {
+                    raw_model = .Some("antigravity/${tr}")
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if json_key_eq(key, "input_tokens") {
+            if read_agy_finite_number(mut p)? is .Some(v) { in_tok = v }
+        } else if json_key_eq(key, "cache_read_tokens") {
+            if read_agy_finite_number(mut p)? is .Some(v) { cache_tok = v }
+        } else if json_key_eq(key, "output_tokens") {
+            if read_agy_finite_number(mut p)? is .Some(v) { out_tok = v }
+        } else if json_key_eq(key, "type") {
+            if p.peek_kind()? is .Str {
+                let t = p.read_str_bytes(mut str_scratch)?
+                if bytes_eq_str(t, "USER_INPUT") || bytes_eq_str(t, "PLANNER_RESPONSE") {
+                    is_user_or_planner = true
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
 }
 
 priv fn process_antigravity_line(
     line: [u8],
     tz: time.TimeZone,
+    mut str_scratch: std.bytes.Bytes,
     mut started_ms: Option<i64>,
     mut last_model: Option<str>,
     mut turns: Vec<AgyTurn>,
 ) {
-    let .Some(obj) = parse_strict_json_object(line) else { return }
+    if started_ms is .Some(_) && !may_affect_agy_after_start(line) { return }
+
+    let p = std.json.Cursor.new(line).to_pull() catch { std.json.Bad { .. } => return }
     let turn_ms: Option<i64> = .None
     let raw_model: Option<str> = .None
     let in_tok: f64 = 0.0
@@ -89,45 +168,16 @@ priv fn process_antigravity_line(
     let out_tok: f64 = 0.0
     let is_user_or_planner = false
 
-    let cur = obj
-    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
-        if json_key_eq(f.key_raw, "created_at") {
-            if cursor_opt_str(f.value) is .Some(s) {
-                turn_ms = parse_iso_to_ms_in_tz(s, tz)
-            }
-        } else if json_key_eq(f.key_raw, "model") {
-            if cursor_opt_str(f.value) is .Some(s) {
-                let tr = s.trim()
-                if !tr.is_empty() {
-                    raw_model = .Some("antigravity/${tr}")
-                }
-            }
-        } else if json_key_eq(f.key_raw, "input_tokens") {
-            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if fk is .Number {
-                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
-                if std.f64.is_finite(v) { in_tok = v }
-            }
-        } else if json_key_eq(f.key_raw, "cache_read_tokens") {
-            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if fk is .Number {
-                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
-                if std.f64.is_finite(v) { cache_tok = v }
-            }
-        } else if json_key_eq(f.key_raw, "output_tokens") {
-            let fk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if fk is .Number {
-                let v = f.value.as_f64() catch { std.json.Bad { .. } => 0.0 }
-                if std.f64.is_finite(v) { out_tok = v }
-            }
-        } else if json_key_eq(f.key_raw, "type") {
-            if cursor_opt_str(f.value) is .Some(t) {
-                if t == "USER_INPUT" || t == "PLANNER_RESPONSE" {
-                    is_user_or_planner = true
-                }
-            }
-        }
+    let ok = try {
+        read_agy_line_pull(
+            mut p, tz, mut str_scratch,
+            mut turn_ms, mut raw_model, mut in_tok, mut cache_tok, mut out_tok, mut is_user_or_planner,
+        )?
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
     }
+    if !ok { return }
 
     if started_ms is .None && turn_ms is .Some(ms) {
         started_ms = .Some(ms)
@@ -159,6 +209,7 @@ priv fn finalize_antigravity_turns(
     turns: [AgyTurn],
     tz: time.TimeZone,
     pricing: PricingCatalog,
+    mut memo: PricingMemo,
 ) -> Option<SessionData> {
     let .Some(s_ms) = started_ms else { return .None }
     if turns.len == 0 { return .None }
@@ -173,7 +224,7 @@ priv fn finalize_antigravity_turns(
         }
         session_add_model_used(mut models_used, mk)
         let cost = if turns[i].tok > 0 {
-            estimate_api_cost(pricing, mk, turns[i].in_tok, turns[i].cache_tok, 0.0, turns[i].out_tok, true)
+            estimate_api_cost_memo(pricing, mut memo, mk, turns[i].in_tok, turns[i].cache_tok, 0.0, turns[i].out_tok, true)
         } else {
             0.0
         }
@@ -190,22 +241,24 @@ priv fn finalize_antigravity_turns(
     })
 }
 
-/// Stream-parse a single Antigravity transcript file. Returns `(false, .None)` on I/O or zstd error
-/// so callers never cache transient read failures.
-pub fn parse_antigravity_single_file(
+/// Stream-parse a single Antigravity transcript file using reusable `ScanScratch` and caller-scoped `PricingMemo`.
+pub fn parse_antigravity_single_file_with_memo(
     file_path: str,
     tz: time.TimeZone,
     pricing: PricingCatalog,
+    mut scratch: ScanScratch,
+    mut memo: PricingMemo,
 ) -> (bool, Option<SessionData>) needs { std.sys.Fs } {
     let started_ms: Option<i64> = .None
     let last_model: Option<str> = .None
     let turns: Vec<AgyTurn> = []
+    let str_scratch = std.bytes.Bytes.with_capacity(256)
 
-    let ok = for_each_line_file(file_path) { line =>
-        process_antigravity_line(line, tz, mut started_ms, mut last_model, mut turns)
+    let ok = for_each_line_file_with(file_path, MAX_ZSTD_OUT_BYTES, mut scratch) { line =>
+        process_antigravity_line(line, tz, mut str_scratch, mut started_ms, mut last_model, mut turns)
     }
     if !ok { return (false, .None) }
-    (true, finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing))
+    (true, finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing, mut memo))
 }
 
 pub fn parse_antigravity_bytes(
@@ -216,10 +269,12 @@ pub fn parse_antigravity_bytes(
     let started_ms: Option<i64> = .None
     let last_model: Option<str> = .None
     let turns: Vec<AgyTurn> = []
+    let str_scratch = std.bytes.Bytes.with_capacity(256)
+    let memo = PricingMemo.new()
 
     let pos: u64 = 0
     while next_nonempty_line(data, mut pos) is .Some(span) {
-        process_antigravity_line(data[span.start..span.end], tz, mut started_ms, mut last_model, mut turns)
+        process_antigravity_line(data[span.start..span.end], tz, mut str_scratch, mut started_ms, mut last_model, mut turns)
     }
-    finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing)
+    finalize_antigravity_turns(started_ms, last_model, turns.view_of(), tz, pricing, mut memo)
 }

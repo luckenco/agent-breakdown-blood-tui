@@ -15,10 +15,10 @@ Built with Blood's first-party native TUI stack (**`pkg/tui`** + **`pkg/terminal
   - **Hamilton stacked share bar**: overflow-safe largest-remainder allocation with exact 128-bit integer group attribution, unified denominator including unattributed remainder, and display-width-safe legend (`+N more` / `+unattr`).
   - **Interactive breakdown table & modals**: keyboard + mouse wheel + click navigation, nested harness→model drill-down with `Esc` history stack, **Day Inspector** (`d` or click any heatmap cell / sparkline bar), **Model Detail** (with embedded daily trend sparkline), **Help** overlay (`?`), and live disk/cache refresh (`r`) preserving the selected calendar date across midnight rollovers.
 - **Fast CLI snapshot mode**: `--once` / `--ascii` (and automatic non-TTY piped fallback) prints a compact ANSI summary, heatmap, and breakdown table.
-- **6-harness data engine + v5 disk cache**:
+- **6-harness data engine + incremental binary cache**:
   - Parses Pi, Codex (`state_5.sqlite` + `.jsonl`/`.jsonl.zst` rollouts + prompt history), Antigravity (`~/.gemini/antigravity-cli/brain`), Claude Code, OMP, OpenCode (`opencode.db`), and `~/traces`.
   - Tiered API-equivalent cost estimation overlaid with `@earendil-works/pi-ai` pricing catalogs.
-  - Incremental mtime/size/timezone/pricing-invalidated cache stored at `~/.cache/agent-breakdown-blood-tui/cache-v1.json` (respects `XDG_CACHE_HOME`).
+  - Incremental checksummed binary caches (`cache-v1.bin`, `activity-v1.bin`, `*-dirs-v1.bin`, and `pricing-v1.bin`) under `~/.cache/agent-breakdown-blood-tui/` (respects `XDG_CACHE_HOME`), invalidated by leaf file mtimes/sizes, timezone, or pricing content hashes.
 
 ## Build & Test
 
@@ -70,13 +70,13 @@ blood build --release -o ./agent-breakdown-blood-tui
 
 ## Benchmarks
 
-Measured on Apple Silicon (`30d --once --ascii`, 6 harnesses, ~5,000+ session/rollout files including zstd archives) vs the Node.js reference (`agent-breakdown.mjs`):
+Measured on Apple Silicon (`--once --ascii`, 6 harnesses, including zstd-compressed archives):
 
-| Implementation / Mode | Wall Time | Speedup vs JS |
-| --- | --- | --- |
-| `agent-breakdown.mjs` (Node.js baseline) | `6.609s` | `1.0×` |
-| `agent-breakdown-blood-tui` cold (`--no-cache`) | `1.135s` | **`5.8×`** |
-| `agent-breakdown-blood-tui` cold (initial cache write) | `1.356s` | **`4.9×`** |
-| `agent-breakdown-blood-tui` warm (median of 5 runs) | **`0.048s`** | **`137×`** |
+| Mode | Wall Time |
+| --- | ---: |
+| Cold `30d` | `~278ms` |
+| Cold `1y` | `~282ms` |
+| Warm `30d` | `~6.6ms` |
+| Warm `1y` | `~6.5ms` |
 
-Release binary: `4.7 MB` arm64 executable linking only `/usr/lib/libSystem.B.dylib`.
+Release binary: `4.8 MB` arm64 executable linking only `/usr/lib/libSystem.B.dylib`.

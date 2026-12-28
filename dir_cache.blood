@@ -1,0 +1,1270 @@
+namespace agent_breakdown_blood_tui
+
+priv const DIR_CACHE_MAGIC: str = "ABDC"
+priv const DIR_CACHE_VERSION: u8 = 3
+priv const DIR_CACHE_MAX_BYTES: u64 = 16_777_216
+priv const DIR_REC_BYTES: u64 = 58u64
+priv const DIR_ENTRY_REC_BYTES: u64 = 8u64
+
+/// Validated directory metadata stamp. Describes membership only — NEVER used as a substitute
+/// for per-leaf `stat()` on any candidate session file.
+@derive(Eq, Copy, bind.Pack)
+pub struct DirStamp {
+    pub present: bool
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+}
+
+pub fn dir_stamp_missing() -> DirStamp {
+    DirStamp { present: false, dev: 0, inode: 0, inode_hi: 0, mtime_ns: 0, ctime_ns: 0 }
+}
+
+pub struct CachedDir {
+    pub path: str
+    pub stamp: DirStamp
+    pub entries: Vec<str>
+}
+
+priv struct CachedRootTree {
+    pub dirs: Vec<CachedDir>
+}
+
+@derive(Copy)
+priv struct LeafCandidate {
+    root_idx: u32
+    dir_idx: u32
+    entry_idx: u32
+}
+
+priv fn join_dir_leaf(dir: str, leaf: str) -> str {
+    if dir.is_empty() { return leaf.clone() }
+    if dir.ends_with("/") { return "${dir}${leaf}" }
+    "${dir}/${leaf}"
+}
+
+pub fn push_joined_dir_leaf(mut buf: std.bytes.Bytes, dir: [u8], leaf: [u8]) {
+    if dir.len == 0 {
+        buf.push_bytes(leaf)
+    } else if dir[dir.len - 1] == '/' {
+        buf.push_bytes(dir)
+        buf.push_bytes(leaf)
+    } else {
+        buf.push_bytes(dir)
+        buf.push_byte('/')
+        buf.push_bytes(leaf)
+    }
+}
+
+priv fn stat_result_to_dir_stamp(res: Result<std.sys.Stat, std.sys.IoError>) -> Option<DirStamp> {
+    match res {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { return .None }
+            if st.mode == 0u16 || st.changed.ns == 0 || (st.inode == 0 && st.inode_hi == 0) {
+                return .None
+            }
+            .Some(DirStamp {
+                present: true,
+                dev: st.dev,
+                inode: st.inode,
+                inode_hi: st.inode_hi,
+                mtime_ns: st.modified.ns,
+                ctime_ns: st.changed.ns,
+            })
+        }
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .NotDir {
+                .Some(dir_stamp_missing())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Zero-alloc `OsPath` directory stamp helper shared by `dir_cache.blood` and `cache.blood`.
+pub fn stat_dir_stamp_os(mut buf: std.bytes.Bytes, follow: bool) -> Option<DirStamp> needs { std.sys.Fs } {
+    let p = std.path.OsPath.from_owned_bytes(std.mem.replace(mut buf, std.bytes.Bytes.new()))
+    let res = if follow {
+        try std.sys.Fs.stat_follow_os(p)
+    } else {
+        try std.sys.Fs.stat_os(p)
+    }
+    buf = std.path.OsPath.into_bytes(move p)
+    stat_result_to_dir_stamp(res)
+}
+
+/// Stat a directory for membership caching:
+/// - `follow = true` (roots): uses `Fs.stat_follow_os` (`stat(2)`) so symlinked session roots
+///   validate the target directory.
+/// - `follow = false` (child dirs): uses `Fs.stat` (`lstat(2)`) so a child dir replaced by a
+///   symlink fails validation and triggers a fresh walk that excludes symlink children.
+/// Returns `.None` on transient I/O errors, non-directory targets, or virtual filesystems
+/// (`MemFs`/`SimFs`) where `mode == 0`, `changed.ns == 0`, or file identity is unavailable.
+pub fn stat_dir_stamp(path: str, follow: bool) -> Option<DirStamp> needs { std.sys.Fs } {
+    let res = if follow {
+        try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    } else {
+        try std.sys.Fs.stat(path)
+    }
+    stat_result_to_dir_stamp(res)
+}
+
+/// Reject same-tick or future timestamps so a concurrent/same-tick write cannot hide behind
+/// a cached directory listing:
+/// - Coarse whole-second filesystems: require >= 2 s age.
+/// - Coarse millisecond/jiffy filesystems (e.g. 1ms/4ms/10ms ticks): require >= 50 ms age.
+/// - Sub-millisecond / nanosecond filesystems (APFS): require >= 1 ms age.
+pub fn dir_stamp_is_fresh(stamp: DirStamp, now_ns: i64) -> bool {
+    if !stamp.present { return true }
+    if stamp.mtime_ns > now_ns - 1_000_000 || stamp.ctime_ns > now_ns - 1_000_000 {
+        return false
+    }
+    if (stamp.mtime_ns % 1_000_000_000 == 0) && (stamp.ctime_ns % 1_000_000_000 == 0) {
+        if stamp.mtime_ns > now_ns - 2_000_000_000 || stamp.ctime_ns > now_ns - 2_000_000_000 {
+            return false
+        }
+    } else if (stamp.mtime_ns % 1_000_000 == 0) && (stamp.ctime_ns % 1_000_000 == 0) {
+        if stamp.mtime_ns > now_ns - 50_000_000 || stamp.ctime_ns > now_ns - 50_000_000 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pack_dir_stamp_raw(st: DirStamp, mut out: buf<u8>) {
+    out.push(if st.present { 1u8 } else { 0u8 })
+    bind.put_le(mut out, st.dev, 8)
+    bind.put_le(mut out, st.inode, 8)
+    bind.put_le(mut out, st.inode_hi, 8)
+    bind.put_le(mut out, st.mtime_ns.to_u64(), 8)
+    bind.put_le(mut out, st.ctime_ns.to_u64(), 8)
+}
+
+pub fn unpack_dir_stamp_raw(bytes: [u8], off: u64) -> Option<DirStamp> {
+    let p = bytes[off]
+    if p > 1u8 { return .None }
+    .Some(DirStamp {
+        present: p == 1u8,
+        dev: std.bytes.load_u64_le(bytes, off + 1),
+        inode: std.bytes.load_u64_le(bytes, off + 9),
+        inode_hi: std.bytes.load_u64_le(bytes, off + 17),
+        mtime_ns: std.bytes.load_u64_le(bytes, off + 25).to_i64(),
+        ctime_ns: std.bytes.load_u64_le(bytes, off + 33).to_i64(),
+    })
+}
+
+/// Encode `*-dirs-v1.bin` v3 in a flat binary arena layout, refusing to allocate or emit
+/// frames exceeding `max_bytes` (so `save_dir_cache_v3` enforces `DIR_CACHE_MAX_BYTES`).
+pub fn encode_dir_cache_v3(trees: [CachedRootTree], max_bytes: u64) -> Option<buf<u8>> {
+    let total_dirs: u64 = 0
+    let total_entries: u64 = 0
+    let dir_path_bytes: u64 = 0
+    let name_bytes: u64 = 0
+    for r in 0..trees.len {
+        total_dirs += trees[r].dirs.len()
+        for d in 0..trees[r].dirs.len() {
+            let cdir = trees[r].dirs[d]
+            dir_path_bytes += cdir.path.len()
+            total_entries += cdir.entries.len()
+            for e in 0..cdir.entries.len() {
+                name_bytes += cdir.entries[e].len()
+            }
+        }
+    }
+    if trees.len > 0xffff_ffffu64
+        || total_dirs > 0xffff_ffffu64
+        || total_entries > 0xffff_ffffu64
+        || dir_path_bytes > max_bytes
+        || name_bytes > max_bytes {
+        return .None
+    }
+    let header_bytes = 5u64 + 4u64 + trees.len * 4u64 + 4u64 + 4u64 + 4u64 + 4u64 + 8u64
+    let dirs_bytes = total_dirs * DIR_REC_BYTES
+    let entries_bytes = total_entries * DIR_ENTRY_REC_BYTES
+    if header_bytes > max_bytes
+        || dirs_bytes > max_bytes - header_bytes
+        || entries_bytes > max_bytes - header_bytes - dirs_bytes {
+        return .None
+    }
+    let rem = max_bytes - header_bytes - dirs_bytes - entries_bytes
+    if dir_path_bytes > rem || name_bytes > rem - dir_path_bytes {
+        return .None
+    }
+    let encoded = std.buf.new<u8>()
+    encoded.push_str(DIR_CACHE_MAGIC)
+    encoded.push(DIR_CACHE_VERSION)
+    bind.put_le(mut encoded, trees.len, 4)
+    for r in 0..trees.len {
+        bind.put_le(mut encoded, trees[r].dirs.len(), 4)
+    }
+    bind.put_le(mut encoded, total_dirs, 4)
+    let dir_path_off: u64 = 0
+    let first_entry: u64 = 0
+    for r in 0..trees.len {
+        for d in 0..trees[r].dirs.len() {
+            let cdir = trees[r].dirs[d]
+            pack_dir_stamp_raw(cdir.stamp, mut encoded)
+            bind.put_le(mut encoded, dir_path_off, 4)
+            bind.put_le(mut encoded, cdir.path.len(), 4)
+            bind.put_le(mut encoded, first_entry, 4)
+            bind.put_le(mut encoded, cdir.entries.len(), 4)
+            encoded.push(if d == 0 { 1u8 } else { 0u8 })
+            dir_path_off += cdir.path.len()
+            first_entry += cdir.entries.len()
+        }
+    }
+    bind.put_le(mut encoded, total_entries, 4)
+    let name_off: u64 = 0
+    for r in 0..trees.len {
+        for d in 0..trees[r].dirs.len() {
+            let cdir = trees[r].dirs[d]
+            for e in 0..cdir.entries.len() {
+                let nm = cdir.entries[e]
+                bind.put_le(mut encoded, name_off, 4)
+                bind.put_le(mut encoded, nm.len(), 4)
+                name_off += nm.len()
+            }
+        }
+    }
+    bind.put_le(mut encoded, dir_path_off, 4)
+    for r in 0..trees.len {
+        for d in 0..trees[r].dirs.len() {
+            encoded.push_str(trees[r].dirs[d].path)
+        }
+    }
+    bind.put_le(mut encoded, name_off, 4)
+    for r in 0..trees.len {
+        for d in 0..trees[r].dirs.len() {
+            let cdir = trees[r].dirs[d]
+            for e in 0..cdir.entries.len() {
+                encoded.push_str(cdir.entries[e])
+            }
+        }
+    }
+    let checksum = std.hash.wyhash(encoded.view_of(), 0)
+    bind.put_le(mut encoded, checksum, 8)
+    if encoded.len() > max_bytes { return .None }
+    .Some(move encoded)
+}
+
+/// Persist `*-dirs-v1.bin` v3 in a flat binary arena layout (zero per-dir/per-entry string
+/// unpack on warm hit), refusing writes exceeding `DIR_CACHE_MAX_BYTES`.
+priv fn save_dir_cache_v3(cache_path: str, trees: [CachedRootTree]) needs { std.sys.Fs } {
+    let .Some(encoded) = encode_dir_cache_v3(trees, DIR_CACHE_MAX_BYTES) else { return }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { std.NotFound => .None }
+    if parent_opt is .Some(dir) {
+        let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => {} }
+    }
+    let _ = std.sys.Fs.write_atomic(cache_path, encoded.view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+priv struct ValidatedDirCache {
+    raw: Vec<u8>
+    total_dirs: u64
+    total_entries: u64
+    dirs_start: u64
+    entries_start: u64
+    dir_paths_start: u64
+    entry_names_start: u64
+}
+
+priv fn validate_dir_range(
+    body: [u8],
+    dirs_start: u64,
+    dir_paths_start: u64,
+    start: u64,
+    end: u64,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    for d in start..end {
+        let doff = dirs_start + d * DIR_REC_BYTES
+        let .Some(want_st) = unpack_dir_stamp_raw(body, doff) else { return false }
+        let p_off = std.bytes.load_u32_le(body, doff + 41).to_u64()
+        let p_len = std.bytes.load_u32_le(body, doff + 45).to_u64()
+        let follow = body[doff + 57] == 1u8
+        buf.clear()
+        buf.push_bytes(body[dir_paths_start + p_off..dir_paths_start + p_off + p_len])
+        if !(stat_dir_stamp_os(mut buf, follow) is .Some(cur) && cur == want_st) {
+            return false
+        }
+    }
+    true
+}
+
+/// Read, checksum-verify, bounds-check, and stamp-validate every cached directory in
+/// `*-dirs-v1.bin` v3 in parallel using worker-local reusable `Bytes`/`OsPath` buffers.
+priv fn load_and_validate_dir_cache_v3(
+    cache_path: str,
+    roots: [str],
+) -> Option<ValidatedDirCache> needs { std.sys.Fs, std.tasks.Tasks } {
+    let raw_b = std.sys.Fs.read_regular_bounded(cache_path, DIR_CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let raw = std.bytes.Bytes.into_vec(move raw_b)
+    let bytes = raw.view_of()
+    if bytes.len < 25 { return .None }
+    let body = bytes[..bytes.len - 8]
+    if body[0] != 'A' || body[1] != 'B' || body[2] != 'D' || body[3] != 'C' || body[4] != DIR_CACHE_VERSION {
+        return .None
+    }
+    if std.hash.wyhash(body, 0) != std.bytes.load_u64_le(bytes, body.len) {
+        return .None
+    }
+
+    let n_roots = std.bytes.load_u32_le(body, 5).to_u64()
+    if n_roots != roots.len { return .None }
+    let off: u64 = 9
+    if n_roots * 4u64 > body.len - off { return .None }
+    let root_first_dirs: Vec<u64> = Vec.with_capacity(n_roots)
+    let sum_dirs: u64 = 0
+    for _ in 0..n_roots {
+        let cnt = std.bytes.load_u32_le(body, off).to_u64()
+        if cnt == 0 { return .None }
+        root_first_dirs.push(sum_dirs)
+        sum_dirs += cnt
+        off += 4
+    }
+    if off + 4 > body.len { return .None }
+    let total_dirs = std.bytes.load_u32_le(body, off).to_u64()
+    off += 4
+    if total_dirs != sum_dirs { return .None }
+    let dirs_start = off
+    let dirs_bytes = total_dirs * DIR_REC_BYTES
+    if dirs_bytes > body.len - off { return .None }
+    off += dirs_bytes
+
+    if off + 4 > body.len { return .None }
+    let total_entries = std.bytes.load_u32_le(body, off).to_u64()
+    off += 4
+    let entries_start = off
+    let entries_bytes = total_entries * DIR_ENTRY_REC_BYTES
+    if entries_bytes > body.len - off { return .None }
+    off += entries_bytes
+
+    if off + 4 > body.len { return .None }
+    let dir_paths_len = std.bytes.load_u32_le(body, off).to_u64()
+    off += 4
+    let dir_paths_start = off
+    if dir_paths_len > body.len - off { return .None }
+    off += dir_paths_len
+
+    if off + 4 > body.len { return .None }
+    let entry_names_len = std.bytes.load_u32_le(body, off).to_u64()
+    off += 4
+    let entry_names_start = off
+    if entry_names_len != body.len - off { return .None }
+
+    // Bounds-check dir records and verify exact root path match at each root's first dir.
+    let cur_root: u64 = 0
+    for d in 0..total_dirs {
+        let doff = dirs_start + d * DIR_REC_BYTES
+        if body[doff] > 1u8 || body[doff + 57] > 1u8 { return .None }
+        let p_off = std.bytes.load_u32_le(body, doff + 41).to_u64()
+        let p_len = std.bytes.load_u32_le(body, doff + 45).to_u64()
+        let f_ent = std.bytes.load_u32_le(body, doff + 49).to_u64()
+        let e_cnt = std.bytes.load_u32_le(body, doff + 53).to_u64()
+        if p_off > dir_paths_len || p_len > dir_paths_len - p_off { return .None }
+        if f_ent > total_entries || e_cnt > total_entries - f_ent { return .None }
+        let expect_root = cur_root < n_roots && d == root_first_dirs[cur_root]
+        if expect_root {
+            let ps = dir_paths_start + p_off
+            let want_root: [u8] = roots[cur_root]
+            if body[doff + 57] != 1u8 || p_len != want_root.len || body[ps..ps + p_len] != want_root {
+                return .None
+            }
+            cur_root += 1
+        } else if body[doff + 57] != 0u8 {
+            return .None
+        }
+    }
+    if cur_root != n_roots { return .None }
+
+    // Bounds-check entry records.
+    for e in 0..total_entries {
+        let eoff = entries_start + e * DIR_ENTRY_REC_BYTES
+        let n_off = std.bytes.load_u32_le(body, eoff).to_u64()
+        let n_len = std.bytes.load_u32_le(body, eoff + 4).to_u64()
+        if n_len == 0 || n_off > entry_names_len || n_len > entry_names_len - n_off { return .None }
+    }
+
+    // Validate EVERY cached directory stamp with reusable OsPath buffers & early abort.
+    // Bounded worker fan-out avoids oversubscribing the pool when 4 walks + rollouts run together.
+    if total_dirs > 0 {
+        let chunk: u64 = 32u64
+        let pool_w = std.tasks.Tasks.width()
+        let cap_w = if pool_w <= 1 { 1u64 } else if pool_w > 6u64 { 6u64 } else { pool_w }
+        let max_chunks = (total_dirs - 1) / chunk + 1
+        let n_workers = if max_chunks < cap_w { max_chunks } else { cap_w }
+        if n_workers <= 1 {
+            let buf = std.bytes.Bytes.with_capacity(160)
+            if !validate_dir_range(body, dirs_start, dir_paths_start, 0, total_dirs, mut buf) {
+                return .None
+            }
+        } else {
+            let next = std.sync.Atomic.new<u64>(0u64)
+            let failed = std.sync.Atomic.new<bool>(false)
+            let _ = std.tasks.run_workers(n_workers) { _wid =>
+                let buf = std.bytes.Bytes.with_capacity(160)
+                loop {
+                    if failed.load(std.sync.Ordering.Relaxed) { break }
+                    let start = next.fetch_add(chunk, std.sync.Ordering.Relaxed)
+                    if start >= total_dirs { break }
+                    let end = if start + chunk < total_dirs { start + chunk } else { total_dirs }
+                    if !validate_dir_range(body, dirs_start, dir_paths_start, start, end, mut buf) {
+                        failed.store(true, std.sync.Ordering.Relaxed)
+                        break
+                    }
+                }
+                true
+            }
+            if failed.load(std.sync.Ordering.Acquire) { return .None }
+        }
+    }
+
+    .Some(ValidatedDirCache {
+        raw: move raw,
+        total_dirs,
+        total_entries,
+        dirs_start,
+        entries_start,
+        dir_paths_start,
+        entry_names_start,
+    })
+}
+
+priv fn canonical_stem_bytes(name: [u8]) -> [u8] {
+    let zst_suf: [u8] = ".jsonl.zst"
+    if name.len >= 10 && name[name.len - 10..name.len] == zst_suf {
+        return name[0..name.len - 10]
+    }
+    let jsonl_suf: [u8] = ".jsonl"
+    if name.len >= 6 && name[name.len - 6..name.len] == jsonl_suf {
+        return name[0..name.len - 6]
+    }
+    name
+}
+
+/// Exact collision-free raw-slice entry deduplication with ZERO per-entry inner `Vec`
+/// allocations on the common (non-colliding 64-bit hash) path, checking exact byte-slice
+/// equality on every hash match.
+priv fn entry_name_is_new_exact(
+    bytes: [u8],
+    entries_start: u64,
+    entry_names_start: u64,
+    entry_idx: u32,
+    strip_ext: bool,
+    mut seen_first: Map<u64, u32>,
+    mut seen_extra: Map<u64, Vec<u32>>,
+) -> bool {
+    let eoff = entries_start + entry_idx.to_u64() * DIR_ENTRY_REC_BYTES
+    let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+    let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+    let raw = bytes[entry_names_start + n_off..entry_names_start + n_off + n_len]
+    let key = if strip_ext { canonical_stem_bytes(raw) } else { raw }
+    let h = std.hash.wyhash(key, 0)
+    match (try seen_first.index_of(h)) {
+        .Err(_) => {
+            seen_first.insert(h, entry_idx)
+            true
+        }
+        .Ok(pos) => {
+            let first = seen_first.values_view()[pos].to_u64()
+            let foff = entries_start + first * DIR_ENTRY_REC_BYTES
+            let fn_off = std.bytes.load_u32_le(bytes, foff).to_u64()
+            let fn_len = std.bytes.load_u32_le(bytes, foff + 4).to_u64()
+            let fraw = bytes[entry_names_start + fn_off..entry_names_start + fn_off + fn_len]
+            let first_key = if strip_ext { canonical_stem_bytes(fraw) } else { fraw }
+            if first_key == key { return false }
+            match (try seen_extra.index_of(h)) {
+                .Ok(bidx) => {
+                    let vals = seen_extra.values_view_mut()
+                    for i in 0..vals[bidx].len() {
+                        let prev = vals[bidx][i].to_u64()
+                        let poff = entries_start + prev * DIR_ENTRY_REC_BYTES
+                        let pn_off = std.bytes.load_u32_le(bytes, poff).to_u64()
+                        let pn_len = std.bytes.load_u32_le(bytes, poff + 4).to_u64()
+                        let praw = bytes[entry_names_start + pn_off..entry_names_start + pn_off + pn_len]
+                        let prev_key = if strip_ext { canonical_stem_bytes(praw) } else { praw }
+                        if prev_key == key { return false }
+                    }
+                    vals[bidx].push(entry_idx)
+                    true
+                }
+                .Err(_) => {
+                    seen_extra.insert(h, [entry_idx])
+                    true
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct StattedLeafHit {
+    entry_idx: u32
+    dir_idx: u32
+    mtime_ns: i64
+    size: u64
+}
+
+/// Real per-leaf `stat_os` across all cached entries using worker-local reusable `OsPath`
+/// buffers, returning `(all_ok, sorted_hits)` with zero `str` allocations!
+priv fn stat_validated_dir_leaves(
+    vdc: ValidatedDirCache,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+) -> (bool, Vec<StattedLeafHit>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if vdc.total_entries == 0 { return (true, []) }
+    let bytes = vdc.raw.view_of()
+    let entry_dir: Vec<u32> = Vec.with_capacity(vdc.total_entries)
+    for d in 0..vdc.total_dirs {
+        let doff = vdc.dirs_start + d * DIR_REC_BYTES
+        let e_cnt = std.bytes.load_u32_le(bytes, doff + 53).to_u64()
+        let d32 = d.to_u32()
+        for _ in 0..e_cnt { entry_dir.push(d32) }
+    }
+
+    let chunk: u64 = 24u64
+    let pool_w = std.tasks.Tasks.width()
+    let cap_w = if pool_w <= 1 { 1u64 } else if pool_w > 8u64 { 8u64 } else { pool_w }
+    let max_chunks = (vdc.total_entries - 1) / chunk + 1
+    let n_workers = if max_chunks < cap_w { max_chunks } else { cap_w }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let had_err = std.sync.Atomic.new<bool>(false)
+    let ed_view = entry_dir.view_of()
+    let batches: Vec<Vec<StattedLeafHit>> = std.tasks.run_workers(n_workers) { _wid =>
+        let buf = std.bytes.Bytes.with_capacity(256)
+        let local: Vec<StattedLeafHit> = []
+        loop {
+            let start = next.fetch_add(chunk, std.sync.Ordering.Relaxed)
+            if start >= vdc.total_entries { break }
+            let end = if start + chunk < vdc.total_entries { start + chunk } else { vdc.total_entries }
+            for e in start..end {
+                let d_idx = ed_view[e].to_u64()
+                let doff = vdc.dirs_start + d_idx * DIR_REC_BYTES
+                let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+                let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+                let eoff = vdc.entries_start + e * DIR_ENTRY_REC_BYTES
+                let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+                let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+
+                buf.clear()
+                push_joined_dir_leaf(
+                    mut buf,
+                    bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len],
+                    bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len],
+                )
+                let p = std.path.OsPath.from_owned_bytes(std.mem.replace(mut buf, std.bytes.Bytes.new()))
+                let res = try std.sys.Fs.stat_os(p)
+                buf = std.path.OsPath.into_bytes(move p)
+                match res {
+                    .Ok(st) => {
+                        if (st.kind is .File) && timestamp_to_local_day_num(tz, st.modified) >= start_cutoff_day {
+                            local.push(StattedLeafHit {
+                                entry_idx: e.to_u32(),
+                                dir_idx: d_idx.to_u32(),
+                                mtime_ns: st.modified.ns,
+                                size: st.len,
+                            })
+                        }
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .NotFound || err.kind is .NotDir) {
+                            had_err.store(true, std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+            }
+        }
+        move local
+    }
+
+    let total_hits: u64 = 0
+    for b in batches { total_hits += b.len() }
+    let hits: Vec<StattedLeafHit> = Vec.with_capacity(total_hits)
+    for b in move batches {
+        for h in move b { hits.push(h) }
+    }
+    hits.sort_unstable_by { a, b => a.entry_idx.cmp(b.entry_idx) }
+    (!had_err.load(std.sync.Ordering.Acquire), move hits)
+}
+
+/// Zero-path-allocation warm fast path for Wave 3B `loader.blood`: returns `.Some((all_ok, digest))`
+/// when `*-dirs-v1.bin` v3 hits (performing real per-leaf `stat_os` on every candidate file and
+/// exact raw-slice stem dedup!), or `.None` on dir-cache miss so caller falls back to full discovery.
+pub fn discover_sessions_cached_digest(
+    roots: [str],
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    cache_path: Option<str>,
+) -> Option<(bool, KeysDigest)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(cp) = cache_path else { return .None }
+    let .Some(vdc) = load_and_validate_dir_cache_v3(cp, roots) else { return .None }
+    let (all_ok, hits) = stat_validated_dir_leaves(vdc, tz, start_cutoff_day)
+    let bytes = vdc.raw.view_of()
+    let seen_first: Map<u64, u32> = Map.with_capacity(hits.len())
+    let seen_extra: Map<u64, Vec<u32>> = Map.new()
+    let hash_buf = std.bytes.Bytes.with_capacity(hits.len() * 128 + 8)
+    hash_buf.push_u64_le(0u64) // placeholder for count
+    let count: u64 = 0
+    for hit in hits {
+        if !entry_name_is_new_exact(bytes, vdc.entries_start, vdc.entry_names_start, hit.entry_idx, true, mut seen_first, mut seen_extra) {
+            continue
+        }
+        let doff = vdc.dirs_start + hit.dir_idx.to_u64() * DIR_REC_BYTES
+        let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+        let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+        let eoff = vdc.entries_start + hit.entry_idx.to_u64() * DIR_ENTRY_REC_BYTES
+        let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+        let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+        let dir_sl = bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len]
+        let name_sl = bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len]
+        let path_len = if dir_sl.len == 0 {
+            name_sl.len
+        } else if dir_sl[dir_sl.len - 1] == '/' {
+            dir_sl.len + name_sl.len
+        } else {
+            dir_sl.len + 1 + name_sl.len
+        }
+        hash_buf.push_u64_le(path_len)
+        push_joined_dir_leaf(mut hash_buf, dir_sl, name_sl)
+        hash_buf.push_u64_le(hit.mtime_ns.to_u64())
+        hash_buf.push_u64_le(hit.size)
+        count += 1
+    }
+    hash_buf.put_u64_le(0u64, count)
+    let v = hash_buf.view_of()
+    let digest = KeysDigest {
+        count,
+        h1: std.hash.wyhash(v, 0),
+        h2: std.hash.wyhash(v, 0x9e3779b97f4a7c15u64),
+    }
+    .Some((all_ok, digest))
+}
+
+/// List a single directory for JSONL tree caching, stamping BEFORE and AFTER `Fs.list`.
+/// Returns `(walk_ok, cacheable, cached_dir, sorted_child_paths)`.
+priv fn list_jsonl_dir_for_cache(
+    dir: str,
+    is_root: bool,
+    now_ns: i64,
+) -> (bool, bool, CachedDir, Vec<str>) needs { std.sys.Fs } {
+    let before = stat_dir_stamp(dir, is_root)
+    let listed = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir {
+                let after = stat_dir_stamp(dir, is_root)
+                let cacheable = match (before, after) {
+                    (.Some(b), .Some(a)) => !b.present && !a.present
+                    _ => false
+                }
+                return (true, cacheable, CachedDir { path: dir.clone(), stamp: dir_stamp_missing(), entries: [] }, [])
+            }
+            return (false, false, CachedDir { path: dir.clone(), stamp: dir_stamp_missing(), entries: [] }, [])
+        }
+    }
+    let file_names: Vec<str> = []
+    let child_names: Vec<str> = []
+    let walk_ok = true
+    let listing_complete = true
+    for entry in move listed {
+        match entry.kind {
+            .Dir => child_names.push(entry.name)
+            .File => {
+                if entry.name.ends_with(".jsonl") || entry.name.ends_with(".jsonl.zst") {
+                    file_names.push(entry.name)
+                }
+            }
+            .Symlink => {}
+            .Other => {
+                let full = join_dir_leaf(dir, entry.name)
+                let (st_ok, st_opt) = stat_checked(full)
+                if !st_ok {
+                    walk_ok = false
+                    listing_complete = false
+                } else {
+                    match st_opt {
+                        .Some(st) => match st.kind {
+                            .Dir => child_names.push(entry.name)
+                            .File => {
+                                if entry.name.ends_with(".jsonl") || entry.name.ends_with(".jsonl.zst") {
+                                    file_names.push(entry.name)
+                                }
+                            }
+                            _ => {}
+                        }
+                        .None => { listing_complete = false }
+                    }
+                }
+            }
+        }
+    }
+    file_names.sort()
+    child_names.sort()
+    let after = stat_dir_stamp(dir, is_root)
+    let (cacheable, stamp) = if listing_complete {
+        match (before, after) {
+            (.Some(b), .Some(a)) if b.present && b == a && dir_stamp_is_fresh(b, now_ns) => (true, b)
+            _ => (false, dir_stamp_missing())
+        }
+    } else {
+        (false, dir_stamp_missing())
+    }
+    let child_paths: Vec<str> = Vec.with_capacity(child_names.len())
+    for name in move child_names {
+        child_paths.push(join_dir_leaf(dir, name))
+    }
+    (walk_ok, cacheable, CachedDir { path: dir.clone(), stamp, entries: move file_names }, move child_paths)
+}
+
+priv fn walk_jsonl_subtree_seq(
+    start_dir: str,
+    now_ns: i64,
+) -> (bool, bool, Vec<CachedDir>) needs { std.sys.Fs } {
+    let dirs: Vec<CachedDir> = []
+    let stack: Vec<str> = [start_dir.clone()]
+    let walk_ok = true
+    let all_cacheable = true
+    while !stack.is_empty() {
+        let dir = stack.pop() catch { std.NotFound => break }
+        let (ok, cacheable, cdir, children) = list_jsonl_dir_for_cache(dir, false, now_ns)
+        if !ok { walk_ok = false }
+        if !cacheable { all_cacheable = false }
+        dirs.push(move cdir)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i].clone())
+        }
+    }
+    (walk_ok, all_cacheable, move dirs)
+}
+
+priv fn walk_jsonl_root_parallel(
+    root: str,
+    now_ns: i64,
+) -> (bool, bool, CachedRootTree) needs { std.sys.Fs, std.tasks.Tasks } {
+    let (root_ok, root_cacheable, root_dir, level1) = list_jsonl_dir_for_cache(root, true, now_ns)
+    let dirs: Vec<CachedDir> = [move root_dir]
+    let walk_ok = root_ok
+    let all_cacheable = root_cacheable
+    if level1.is_empty() {
+        return (walk_ok, all_cacheable, CachedRootTree { dirs: move dirs })
+    }
+    let l1_results: Vec<(bool, bool, Vec<CachedDir>)> = std.tasks.par_map_dynamic(level1.view_of(), 1u64, { p1 =>
+        let (ok1, c1, d1, level2) = list_jsonl_dir_for_cache(p1, false, now_ns)
+        let sub: Vec<CachedDir> = [move d1]
+        let ok = ok1
+        let cacheable = c1
+        if !level2.is_empty() {
+            let l2_results: Vec<(bool, bool, Vec<CachedDir>)> = std.tasks.par_map_dynamic(level2.view_of(), 1u64, { p2 =>
+                walk_jsonl_subtree_seq(p2, now_ns)
+            })
+            for r2 in move l2_results {
+                let (ok2, c2, d2) = move r2
+                if !ok2 { ok = false }
+                if !c2 { cacheable = false }
+                sub.append_move(move d2)
+            }
+        }
+        (ok, cacheable, move sub)
+    })
+    for r1 in move l1_results {
+        let (ok1, c1, d1) = move r1
+        if !ok1 { walk_ok = false }
+        if !c1 { all_cacheable = false }
+        dirs.append_move(move d1)
+    }
+    (walk_ok, all_cacheable, CachedRootTree { dirs: move dirs })
+}
+
+/// Discover JSONL/JSONL.ZST sessions across `roots` using flat-arena `*-dirs-v1.bin` v3 caching
+/// AND real per-leaf `stat_os()` on EVERY candidate file before cutoff & exact stem dedup.
+/// Preserves exact DFS pre-order and root priority (live before traces).
+pub fn discover_sessions_cached(
+    roots: [str],
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    now_ns: i64,
+    cache_path: Option<str>,
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
+    // Fast warm path: flat-arena v3 dir cache hit (zero Vec<CachedDir>/filename unpack!).
+    if cache_path is .Some(cp) {
+        if load_and_validate_dir_cache_v3(cp, roots) is .Some(vdc) {
+            let (all_ok, hits) = stat_validated_dir_leaves(vdc, tz, start_cutoff_day)
+            let bytes = vdc.raw.view_of()
+            let seen_first: Map<u64, u32> = Map.with_capacity(hits.len())
+            let seen_extra: Map<u64, Vec<u32>> = Map.new()
+            let ordered: Vec<CachedFileKey> = Vec.with_capacity(hits.len())
+            let pbuf = std.bytes.Bytes.with_capacity(256)
+            for hit in hits {
+                if !entry_name_is_new_exact(bytes, vdc.entries_start, vdc.entry_names_start, hit.entry_idx, true, mut seen_first, mut seen_extra) {
+                    continue
+                }
+                let doff = vdc.dirs_start + hit.dir_idx.to_u64() * DIR_REC_BYTES
+                let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+                let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+                let eoff = vdc.entries_start + hit.entry_idx.to_u64() * DIR_ENTRY_REC_BYTES
+                let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+                let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+                pbuf.clear()
+                push_joined_dir_leaf(
+                    mut pbuf,
+                    bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len],
+                    bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len],
+                )
+                let path = pbuf.to_str() catch { std.Malformed => continue }
+                ordered.push(CachedFileKey { path, mtime_ns: hit.mtime_ns, size: hit.size })
+            }
+            return (all_ok, move ordered)
+        }
+    }
+
+    // Cold / dir-cache miss: parallel recursive walk across all roots.
+    let walked: Vec<(bool, bool, CachedRootTree)> = std.tasks.par_map_dynamic(roots, 1u64, { r =>
+        walk_jsonl_root_parallel(r, now_ns)
+    })
+    let walk_ok = true
+    let all_cacheable = true
+    let trees: Vec<CachedRootTree> = Vec.with_capacity(walked.len())
+    for res in move walked {
+        let (ok, cacheable, tree) = move res
+        if !ok { walk_ok = false }
+        if !cacheable { all_cacheable = false }
+        trees.push(move tree)
+    }
+    if walk_ok && all_cacheable {
+        if cache_path is .Some(cp) {
+            save_dir_cache_v3(cp, trees.view_of())
+        }
+    }
+
+    let total_files: u64 = 0
+    for r in 0..trees.len() {
+        for d in 0..trees[r].dirs.len() {
+            total_files += trees[r].dirs[d].entries.len()
+        }
+    }
+    if total_files == 0 {
+        return (walk_ok, [])
+    }
+    let candidates: Vec<LeafCandidate> = Vec.with_capacity(total_files)
+    for r in 0..trees.len() {
+        for d in 0..trees[r].dirs.len() {
+            let n = trees[r].dirs[d].entries.len()
+            for e in 0..n {
+                candidates.push(LeafCandidate {
+                    root_idx: r.to_u32(),
+                    dir_idx: d.to_u32(),
+                    entry_idx: e.to_u32(),
+                })
+            }
+        }
+    }
+
+    let statted: Vec<(bool, Option<CachedFileKey>)> = std.tasks.par_map_dynamic(candidates.view_of(), 16u64, { c =>
+        let dir = trees[c.root_idx.to_u64()].dirs[c.dir_idx.to_u64()]
+        let fname = dir.entries[c.entry_idx.to_u64()]
+        let full = join_dir_leaf(dir.path, fname)
+        let (st_ok, st_opt) = stat_checked(full)
+        if !st_ok { return (false, .None) }
+        let .Some(st) = st_opt else { return (true, .None) }
+        if !(st.kind is .File) { return (true, .None) }
+        if timestamp_to_local_day_num(tz, st.modified) >= start_cutoff_day {
+            return (true, .Some(CachedFileKey { path: full, mtime_ns: st.modified.ns, size: st.len }))
+        }
+        (true, .None)
+    })
+
+    let all_ok = walk_ok
+    let seen_stems: Set<str> = Set.with_capacity(statted.len())
+    let ordered: Vec<CachedFileKey> = Vec.with_capacity(statted.len())
+    for item in move statted {
+        let (ok, key_opt) = move item
+        if !ok { all_ok = false }
+        if move key_opt is .Some(file) {
+            if seen_stems.insert(canonical_session_stem(file.path)) {
+                ordered.push(file)
+            }
+        }
+    }
+    (all_ok, move ordered)
+}
+
+/// List a single Antigravity root directory's child conversation dir names, stamping BEFORE and AFTER.
+priv fn list_agy_root_for_cache(
+    root: str,
+    now_ns: i64,
+) -> (bool, bool, CachedRootTree) needs { std.sys.Fs } {
+    let before = stat_dir_stamp(root, true)
+    let listed = std.sys.Fs.list(root) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir {
+                let after = stat_dir_stamp(root, true)
+                let cacheable = match (before, after) {
+                    (.Some(b), .Some(a)) => !b.present && !a.present
+                    _ => false
+                }
+                return (true, cacheable, CachedRootTree {
+                    dirs: [CachedDir { path: root.clone(), stamp: dir_stamp_missing(), entries: [] }],
+                })
+            }
+            return (false, false, CachedRootTree {
+                dirs: [CachedDir { path: root.clone(), stamp: dir_stamp_missing(), entries: [] }],
+            })
+        }
+    }
+    let ids: Vec<str> = Vec.with_capacity(listed.len())
+    let walk_ok = true
+    let listing_complete = true
+    for entry in move listed {
+        match entry.kind {
+            .Dir => ids.push(entry.name)
+            .File | .Symlink => {}
+            .Other => {
+                let full = join_dir_leaf(root, entry.name)
+                let (st_ok, st_opt) = stat_checked(full)
+                if !st_ok {
+                    walk_ok = false
+                    listing_complete = false
+                } else {
+                    match st_opt {
+                        .Some(st) => {
+                            if st.kind is .Dir { ids.push(entry.name) }
+                        }
+                        .None => { listing_complete = false }
+                    }
+                }
+            }
+        }
+    }
+    ids.sort()
+    let after = stat_dir_stamp(root, true)
+    let (cacheable, stamp) = if listing_complete {
+        match (before, after) {
+            (.Some(b), .Some(a)) if b.present && b == a && dir_stamp_is_fresh(b, now_ns) => (true, b)
+            _ => (false, dir_stamp_missing())
+        }
+    } else {
+        (false, dir_stamp_missing())
+    }
+    (walk_ok, cacheable, CachedRootTree {
+        dirs: [CachedDir { path: root.clone(), stamp, entries: move ids }],
+    })
+}
+
+priv const AGY_CANDIDATE_NAMES: [str; 4] = [
+    ".system_generated/logs/transcript_full.jsonl",
+    ".system_generated/logs/transcript.jsonl",
+    "transcript_full.jsonl.zst",
+    "transcript_full.jsonl",
+]
+
+@derive(Copy)
+priv struct AgyLeafHit {
+    entry_idx: u32
+    dir_idx: u32
+    cand_idx: u8
+    mtime_ns: i64
+    size: u64
+}
+
+/// Probe the 4 Antigravity transcript candidates in priority order using a worker-local
+/// reusable `Bytes`/`OsPath` buffer and symlink-consistent `stat_regular_file_os`.
+priv fn probe_agy_conv_bytes(
+    root_sl: [u8],
+    conv_sl: [u8],
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    mut buf: std.bytes.Bytes,
+) -> (bool, Option<(u8, i64, u64)>) needs { std.sys.Fs } {
+    buf.clear()
+    buf.push_bytes(root_sl)
+    buf.push_byte('/')
+    buf.push_bytes(conv_sl)
+    buf.push_byte('/')
+    let prefix_len = buf.len()
+
+    for i in 0..4u64 {
+        buf.truncate(prefix_len)
+        buf.push_str(AGY_CANDIDATE_NAMES[i])
+        let (ok, st_opt) = stat_regular_file_os(mut buf)
+        if !ok { return (false, .None) }
+        let .Some(st) = st_opt else { continue }
+        if timestamp_to_local_day_num(tz, st.modified) < start_cutoff_day { break }
+        return (true, .Some((i.to_u8(), st.modified.ns, st.len)))
+    }
+    (true, .None)
+}
+
+priv fn stat_validated_agy_roots(
+    vdc: ValidatedDirCache,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+) -> (bool, Vec<AgyLeafHit>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if vdc.total_entries == 0 { return (true, []) }
+    let bytes = vdc.raw.view_of()
+    let entry_dir: Vec<u32> = Vec.with_capacity(vdc.total_entries)
+    for d in 0..vdc.total_dirs {
+        let doff = vdc.dirs_start + d * DIR_REC_BYTES
+        let e_cnt = std.bytes.load_u32_le(bytes, doff + 53).to_u64()
+        let d32 = d.to_u32()
+        for _ in 0..e_cnt { entry_dir.push(d32) }
+    }
+
+    let chunk: u64 = 24u64
+    let pool_w = std.tasks.Tasks.width()
+    let cap_w = if pool_w <= 1 { 1u64 } else if pool_w > 8u64 { 8u64 } else { pool_w }
+    let max_chunks = (vdc.total_entries - 1) / chunk + 1
+    let n_workers = if max_chunks < cap_w { max_chunks } else { cap_w }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let had_err = std.sync.Atomic.new<bool>(false)
+    let ed_view = entry_dir.view_of()
+    let batches: Vec<Vec<AgyLeafHit>> = std.tasks.run_workers(n_workers) { _wid =>
+        let buf = std.bytes.Bytes.with_capacity(256)
+        let local: Vec<AgyLeafHit> = []
+        loop {
+            let start = next.fetch_add(chunk, std.sync.Ordering.Relaxed)
+            if start >= vdc.total_entries { break }
+            let end = if start + chunk < vdc.total_entries { start + chunk } else { vdc.total_entries }
+            for e in start..end {
+                let d_idx = ed_view[e].to_u64()
+                let doff = vdc.dirs_start + d_idx * DIR_REC_BYTES
+                let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+                let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+                let eoff = vdc.entries_start + e * DIR_ENTRY_REC_BYTES
+                let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+                let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+                let (ok, hit_opt) = probe_agy_conv_bytes(
+                    bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len],
+                    bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len],
+                    tz,
+                    start_cutoff_day,
+                    mut buf,
+                )
+                if !ok { had_err.store(true, std.sync.Ordering.Relaxed) }
+                if hit_opt is .Some((cand_idx, mtime_ns, size)) {
+                    local.push(AgyLeafHit {
+                        entry_idx: e.to_u32(),
+                        dir_idx: d_idx.to_u32(),
+                        cand_idx,
+                        mtime_ns,
+                        size,
+                    })
+                }
+            }
+        }
+        move local
+    }
+
+    let total_hits: u64 = 0
+    for b in batches { total_hits += b.len() }
+    let hits: Vec<AgyLeafHit> = Vec.with_capacity(total_hits)
+    for b in move batches {
+        for h in move b { hits.push(h) }
+    }
+    hits.sort_unstable_by { a, b => a.entry_idx.cmp(b.entry_idx) }
+    (!had_err.load(std.sync.Ordering.Acquire), move hits)
+}
+
+/// Zero-path-allocation Antigravity warm digest fast path for Wave 3B `loader.blood`:
+/// returns `.Some((all_ok, digest))` on `agy-dirs-v1.bin` v3 hit (performing fresh 4-path
+/// per-conv `stat_regular_file_os` resolution), or `.None` on root-cache miss.
+pub fn collect_antigravity_cached_digest(
+    home: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    cache_path: Option<str>,
+) -> Option<(bool, KeysDigest)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(cp) = cache_path else { return .None }
+    let traces = std.path.join(home, "traces")
+    let roots: [str; 4] = [
+        "${home}/.gemini/antigravity-cli/brain",
+        "${home}/.gemini/antigravity/brain",
+        "${traces}/antigravity-cli/transcripts",
+        "${traces}/antigravity/transcripts",
+    ]
+    let .Some(vdc) = load_and_validate_dir_cache_v3(cp, roots) else { return .None }
+    let (all_ok, hits) = stat_validated_agy_roots(vdc, tz, start_cutoff_day)
+    let bytes = vdc.raw.view_of()
+    let seen_first: Map<u64, u32> = Map.with_capacity(hits.len())
+    let seen_extra: Map<u64, Vec<u32>> = Map.new()
+    let hash_buf = std.bytes.Bytes.with_capacity(hits.len() * 144 + 8)
+    hash_buf.push_u64_le(0u64)
+    let count: u64 = 0
+    for hit in hits {
+        if !entry_name_is_new_exact(bytes, vdc.entries_start, vdc.entry_names_start, hit.entry_idx, false, mut seen_first, mut seen_extra) {
+            continue
+        }
+        let doff = vdc.dirs_start + hit.dir_idx.to_u64() * DIR_REC_BYTES
+        let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+        let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+        let eoff = vdc.entries_start + hit.entry_idx.to_u64() * DIR_ENTRY_REC_BYTES
+        let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+        let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+        let root_sl = bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len]
+        let conv_sl = bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len]
+        let cand_str = AGY_CANDIDATE_NAMES[hit.cand_idx.to_u64()]
+        let path_len = root_sl.len + 1 + conv_sl.len + 1 + cand_str.len()
+        hash_buf.push_u64_le(path_len)
+        hash_buf.push_bytes(root_sl)
+        hash_buf.push_byte('/')
+        hash_buf.push_bytes(conv_sl)
+        hash_buf.push_byte('/')
+        hash_buf.push_str(cand_str)
+        hash_buf.push_u64_le(hit.mtime_ns.to_u64())
+        hash_buf.push_u64_le(hit.size)
+        count += 1
+    }
+    hash_buf.put_u64_le(0u64, count)
+    let v = hash_buf.view_of()
+    let digest = KeysDigest {
+        count,
+        h1: std.hash.wyhash(v, 0),
+        h2: std.hash.wyhash(v, 0x9e3779b97f4a7c15u64),
+    }
+    .Some((all_ok, digest))
+}
+
+/// Parallelize all 4 Antigravity roots simultaneously with flat-arena v3 top-level-root
+/// membership caching (never caching nested conv subdirs) and fresh per-conversation
+/// transcript resolution.
+pub fn collect_antigravity_transcripts_cached(
+    home: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    now_ns: i64,
+    cache_path: Option<str>,
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let traces = std.path.join(home, "traces")
+    let roots: [str; 4] = [
+        "${home}/.gemini/antigravity-cli/brain",
+        "${home}/.gemini/antigravity/brain",
+        "${traces}/antigravity-cli/transcripts",
+        "${traces}/antigravity/transcripts",
+    ]
+
+    if cache_path is .Some(cp) {
+        if load_and_validate_dir_cache_v3(cp, roots) is .Some(vdc) {
+            let (all_ok, hits) = stat_validated_agy_roots(vdc, tz, start_cutoff_day)
+            let bytes = vdc.raw.view_of()
+            let seen_first: Map<u64, u32> = Map.with_capacity(hits.len())
+            let seen_extra: Map<u64, Vec<u32>> = Map.new()
+            let out: Vec<CachedFileKey> = Vec.with_capacity(hits.len())
+            let pbuf = std.bytes.Bytes.with_capacity(256)
+            for hit in hits {
+                if !entry_name_is_new_exact(bytes, vdc.entries_start, vdc.entry_names_start, hit.entry_idx, false, mut seen_first, mut seen_extra) {
+                    continue
+                }
+                let doff = vdc.dirs_start + hit.dir_idx.to_u64() * DIR_REC_BYTES
+                let p_off = std.bytes.load_u32_le(bytes, doff + 41).to_u64()
+                let p_len = std.bytes.load_u32_le(bytes, doff + 45).to_u64()
+                let eoff = vdc.entries_start + hit.entry_idx.to_u64() * DIR_ENTRY_REC_BYTES
+                let n_off = std.bytes.load_u32_le(bytes, eoff).to_u64()
+                let n_len = std.bytes.load_u32_le(bytes, eoff + 4).to_u64()
+                pbuf.clear()
+                pbuf.push_bytes(bytes[vdc.dir_paths_start + p_off..vdc.dir_paths_start + p_off + p_len])
+                pbuf.push_byte('/')
+                pbuf.push_bytes(bytes[vdc.entry_names_start + n_off..vdc.entry_names_start + n_off + n_len])
+                pbuf.push_byte('/')
+                pbuf.push_str(AGY_CANDIDATE_NAMES[hit.cand_idx.to_u64()])
+                let path = pbuf.to_str() catch { std.Malformed => continue }
+                out.push(CachedFileKey { path, mtime_ns: hit.mtime_ns, size: hit.size })
+            }
+            return (all_ok, move out)
+        }
+    }
+
+    let walked: Vec<(bool, bool, CachedRootTree)> = std.tasks.par_map_dynamic(roots, 1u64, { r =>
+        list_agy_root_for_cache(r, now_ns)
+    })
+    let walk_ok = true
+    let all_cacheable = true
+    let trees: Vec<CachedRootTree> = Vec.with_capacity(4)
+    for res in move walked {
+        let (ok, cacheable, tree) = move res
+        if !ok { walk_ok = false }
+        if !cacheable { all_cacheable = false }
+        trees.push(move tree)
+    }
+    if walk_ok && all_cacheable {
+        if cache_path is .Some(cp) {
+            save_dir_cache_v3(cp, trees.view_of())
+        }
+    }
+
+    let total_convs: u64 = 0
+    for r in 0..trees.len() {
+        if !trees[r].dirs.is_empty() {
+            total_convs += trees[r].dirs[0].entries.len()
+        }
+    }
+    if total_convs == 0 {
+        return (walk_ok, [])
+    }
+
+    let candidates: Vec<LeafCandidate> = Vec.with_capacity(total_convs)
+    for r in 0..trees.len() {
+        if trees[r].dirs.is_empty() { continue }
+        let n = trees[r].dirs[0].entries.len()
+        for e in 0..n {
+            candidates.push(LeafCandidate { root_idx: r.to_u32(), dir_idx: 0u32, entry_idx: e.to_u32() })
+        }
+    }
+
+    let chunk: u64 = 16u64
+    let pool_w = std.tasks.Tasks.width()
+    let max_chunks = (total_convs - 1) / chunk + 1
+    let n_workers = if pool_w <= 1 { 1u64 } else if max_chunks < pool_w { max_chunks } else { pool_w }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let batches: Vec<Vec<(u64, bool, Option<(str, CachedFileKey)>)>> = std.tasks.run_workers(n_workers) { _wid =>
+        let buf = std.bytes.Bytes.with_capacity(256)
+        let local: Vec<(u64, bool, Option<(str, CachedFileKey)>)> = []
+        loop {
+            let start = next.fetch_add(chunk, std.sync.Ordering.Relaxed)
+            if start >= total_convs { break }
+            let end = if start + chunk < total_convs { start + chunk } else { total_convs }
+            for idx in start..end {
+                let c = candidates[idx]
+                let root_dir = trees[c.root_idx.to_u64()].dirs[0]
+                let conv_id = root_dir.entries[c.entry_idx.to_u64()]
+                let r_sl: [u8] = root_dir.path
+                let c_sl: [u8] = conv_id
+                let (ok, hit_opt) = probe_agy_conv_bytes(r_sl, c_sl, tz, start_cutoff_day, mut buf)
+                if !ok {
+                    local.push((idx, false, .None))
+                } else if hit_opt is .Some((cand_idx, mtime_ns, size)) {
+                    let path = "${root_dir.path}/${conv_id}/${AGY_CANDIDATE_NAMES[cand_idx.to_u64()]}"
+                    local.push((idx, true, .Some((conv_id.clone(), CachedFileKey { path, mtime_ns, size }))))
+                }
+            }
+        }
+        move local
+    }
+
+    let all_ok = walk_ok
+    let hits: Vec<(u64, str, CachedFileKey)> = []
+    for batch in move batches {
+        for item in move batch {
+            let (idx, ok, hit) = move item
+            if !ok { all_ok = false }
+            if move hit is .Some((id, file)) {
+                hits.push((idx, move id, move file))
+            }
+        }
+    }
+    hits.sort_unstable_by { a, b => a.0.cmp(b.0) }
+
+    let seen_convs: Set<str> = Set.with_capacity(hits.len())
+    let out: Vec<CachedFileKey> = Vec.with_capacity(hits.len())
+    for item in move hits {
+        let (_, id, file) = move item
+        if seen_convs.insert(id) {
+            out.push(file)
+        }
+    }
+    (all_ok, move out)
+}
