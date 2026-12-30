@@ -1,6 +1,6 @@
 # agent-breakdown-blood-tui
 
-A standalone, pure-Blood (`0.0.19`) terminal dashboard for analyzing AI coding agent usage across all 6 local harnesses (`pi`, `codex`, `antigravity`, `claude`, `omp`, `opencode`) plus archived `~/traces`.
+A standalone, pure-Blood (`0.0.28`) terminal dashboard for analyzing AI coding agent usage across all 6 local harnesses (`pi`, `codex`, `antigravity`, `claude`, `omp`, `opencode`) plus archived `~/traces`.
 
 Built with Blood's first-party native TUI stack (**`pkg/tui`** + **`pkg/terminal`**, zero `pkg/ui` GPU/Metal windowing dependencies, zero C sources). The compiled arm64 release binary links only `/usr/lib/libSystem.B.dylib`.
 
@@ -22,11 +22,11 @@ Built with Blood's first-party native TUI stack (**`pkg/tui`** + **`pkg/terminal
 
 ## Build & Test
 
-Requires Blood `0.0.19` (`~/.blood/bin/blood`):
+Requires Blood `0.0.28` (`~/.blood/bin/blood`):
 
 ```sh
 blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test --release
+BLOOD_NO_VERDICT_CACHE=1 blood test
 blood build --release -o ./agent-breakdown-blood-tui
 ```
 

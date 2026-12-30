@@ -91,8 +91,8 @@ pub const TUI_TEXT_PRIMARY: Rgb = Rgb { r: 230u8, g: 237u8, b: 243u8 }
 pub const TUI_TEXT_SECONDARY: Rgb = Rgb { r: 139u8, g: 148u8, b: 158u8 }
 pub const TUI_TEXT_MUTED: Rgb = Rgb { r: 86u8, g: 95u8, b: 109u8 }
 
-pub fn tui_rgb(c: Rgb) -> tui.Color {
-    tui.Color.rgb(c.r, c.g, c.b)
+pub fn tui_rgb(c: Rgb) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.rgb(c.r, c.g, c.b)
 }
 
 pub fn metric_accent_rgb(m: Metric) -> Rgb {
@@ -566,7 +566,7 @@ priv fn draw_tab_pill(
     key: str,
     label: str,
     active: bool,
-    accent: tui.Color,
+    accent: ui.tokens.PackedColor,
     move msg: TuiMsg,
 ) {
     let fg = if active { accent } else { tui_rgb(TUI_TEXT_SECONDARY) }
@@ -661,7 +661,7 @@ priv fn draw_kpi_card_box(
     val_text: str,
     rate_text: str,
     active: bool,
-    accent: tui.Color,
+    accent: ui.tokens.PackedColor,
     tall: bool,
     compact_strip: bool,
     inner_cols: u64,

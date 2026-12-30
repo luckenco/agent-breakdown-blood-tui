@@ -783,7 +783,7 @@ pub fn emit_spark_bar_row_spans(
     plot_w: u64,
     ry: u64,
     bar_rows: u64,
-    plot_bg: tui.Color,
+    plot_bg: ui.tokens.PackedColor,
 ) {
     if plot_w == 0 || bar_rows == 0 { return }
     let empty_col = tui_rgb(EMPTY_CELL)

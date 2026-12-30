@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     blood-src = {
-      url = "github:anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34";
+      url = "github:anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211";
       flake = false;
     };
   };
@@ -16,19 +16,19 @@
       ...
     }:
     let
-      bloodVersion = "0.0.19";
+      bloodVersion = "0.0.28";
       bloodTarballs = {
         aarch64-darwin = {
           file = "blood-${bloodVersion}-macos-arm64.tar.gz";
-          hash = "sha256-fLtV2uWdciTi0fscaiBKTTYBBcJY96ig5GNjfO2SISg=";
+          hash = "sha256-ZwN/SxPW6OrP2fMg2sKgL59v45MmO+0G0CuigdstnuE=";
         };
         x86_64-linux = {
           file = "blood-${bloodVersion}-linux-x86_64.tar.gz";
-          hash = "sha256-HtnBoi8mpd4EkBoM0qxOXchvx03BFRIx0wzAH4ihucg=";
+          hash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
         };
         aarch64-linux = {
           file = "blood-${bloodVersion}-linux-arm64.tar.gz";
-          hash = "sha256-JI0XnE1CwjigWrhQi13iye4yeCKQUyJ06AVjk+RtHpA=";
+          hash = "sha256-ZXYQ82osCwQUimUfLxMI9Y7zBOEfKZGkt+CtIgfbG84=";
         };
       };
       systems = builtins.attrNames bloodTarballs;
@@ -70,7 +70,7 @@
             tar -xzf "${bloodTarball}" -C "$TMPDIR/blood-toolchain"
 
             cp *.blood "$TMPDIR/ws/app/"
-            sed -i 's/, source: \.Blood//g' "$TMPDIR/ws/app/package.blood"
+            sed -i '/^[[:space:]]*toolchain:/d; s/, source: \.Blood//g' "$TMPDIR/ws/app/package.blood"
 
             for p in ansi bsqlite fuzzy terminal time tui; do
               cp -R "${blood-src}/pkg/$p" "$TMPDIR/ws/pkg/$p"
@@ -98,6 +98,7 @@
 
             export HOME="$TMPDIR/home"
             export XDG_CACHE_HOME="$TMPDIR/cache"
+            export BLOOD_TOOLCHAIN=local
             export BLOOD_CC="${pkgs.clangStdenv.cc}/bin/clang"
             (cd "$TMPDIR/ws" && "$TMPDIR/blood-toolchain/blood" build agent_breakdown_blood_tui.main --release -o "$TMPDIR/agent-breakdown")
 

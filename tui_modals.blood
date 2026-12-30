@@ -620,9 +620,9 @@ priv fn emit_help_row(
     desc: str,
     key_w: u64,
     inner_w: u64,
-    key_col: tui.Color,
-    txt_col: tui.Color,
-    bg: tui.Color,
+    key_col: ui.tokens.PackedColor,
+    txt_col: ui.tokens.PackedColor,
+    bg: ui.tokens.PackedColor,
 ) {
     let desc_w = if inner_w > key_w + 1 { inner_w - key_w - 1 } else { 0 }
     v.rich(width: .Fill, height: .fixed(1), background: bg) { v =>

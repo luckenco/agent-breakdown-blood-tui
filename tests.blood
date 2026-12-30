@@ -1045,11 +1045,11 @@ test "B8 regression: sparkline downsampling handles zero width, peaks, selected 
 }
 
 priv fn make_tzif_v2_footer(posix_tz: str) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     // v1 header (44 bytes) + 1 dummy ttinfo (6 bytes) + 1 abbrev byte ('\0')
     w.push_bytes("TZif")
-    w.push_u8('2')
-    for _ in 0u64..15u64 { w.push_u8(0u8) }
+    w.push('2')
+    for _ in 0u64..15u64 { w.push(0u8) }
     w.push_u32_be(0u32)
     w.push_u32_be(0u32)
     w.push_u32_be(0u32)
@@ -1057,13 +1057,13 @@ priv fn make_tzif_v2_footer(posix_tz: str) -> Vec<u8> {
     w.push_u32_be(1u32)
     w.push_u32_be(1u32)
     w.push_u32_be(0u32)
-    w.push_u8(0u8)
-    w.push_u8(0u8)
-    w.push_u8(0u8)
+    w.push(0u8)
+    w.push(0u8)
+    w.push(0u8)
     // v2 header (44 bytes) + 1 dummy ttinfo (6 bytes) + 1 abbrev byte ('\0')
     w.push_bytes("TZif")
-    w.push_u8('2')
-    for _ in 0u64..15u64 { w.push_u8(0u8) }
+    w.push('2')
+    for _ in 0u64..15u64 { w.push(0u8) }
     w.push_u32_be(0u32)
     w.push_u32_be(0u32)
     w.push_u32_be(0u32)
@@ -1071,14 +1071,14 @@ priv fn make_tzif_v2_footer(posix_tz: str) -> Vec<u8> {
     w.push_u32_be(1u32)
     w.push_u32_be(1u32)
     w.push_u32_be(0u32)
-    w.push_u8(0u8)
-    w.push_u8(0u8)
-    w.push_u8(0u8)
+    w.push(0u8)
+    w.push(0u8)
+    w.push(0u8)
     // Footer: \n<posix_tz>\n
-    w.push_u8('\n')
+    w.push('\n')
     w.push_bytes(posix_tz)
-    w.push_u8('\n')
-    w.into_vec()
+    w.push('\n')
+    w
 }
 
 test "B9 regression: DST spring-forward gap shifts forward (before offset) and fall-back fold uses earlier offset" {
