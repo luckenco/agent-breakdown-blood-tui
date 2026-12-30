@@ -41,7 +41,45 @@
 |---|---|
 | <img alt="nix" src="https://img.shields.io/badge/nix-0a0a0a?style=flat-square&logo=nixos&logoColor=dc1f3a"> | `nix profile install github:luckenco/bleed` |
 | <img alt="nix run" src="https://img.shields.io/badge/nix%20run-0a0a0a?style=flat-square&logo=nixos&logoColor=dc1f3a"> | `nix run github:luckenco/bleed -- 30d` |
-| <img alt="releases" src="https://img.shields.io/badge/releases-0a0a0a?style=flat-square&logo=github&logoColor=dc1f3a"> | Download prebuilt `macos-arm64`, `linux-x86_64`, or `linux-arm64` packages from the [releases page](https://github.com/luckenco/bleed/releases) |
+| <img alt="releases" src="https://img.shields.io/badge/releases-0a0a0a?style=flat-square&logo=github&logoColor=dc1f3a"> | Download prebuilt `macos-arm64`, `macos-x86_64`, `linux-x86_64`, or `linux-arm64` archives from the [releases page](https://github.com/luckenco/bleed/releases) |
+
+macOS releases (`arm64` and `x86_64`) are Developer ID signed and Apple notarized — they run under Gatekeeper out of the box without quarantine workarounds. Each archive contains a single standalone `bleed` binary with no extra runtime assets.
+
+<details>
+<summary><b>Install or upgrade from GitHub Releases</b></summary>
+
+<br>
+
+Pick a release tag (e.g. `v0.1.0`), verify the archive against `SHA256SUMS`, and install to `~/.local/bin/bleed`:
+
+```sh
+TAG=v0.1.0
+VERSION="${TAG#v}"
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)  TARGET=macos-arm64 ;;
+  Darwin-x86_64) TARGET=macos-x86_64 ;;
+  Linux-x86_64)  TARGET=linux-x86_64 ;;
+  Linux-aarch64) TARGET=linux-arm64 ;;
+esac
+ARCHIVE="bleed-${VERSION}-${TARGET}.tar.gz"
+BASE="https://github.com/luckenco/bleed/releases/download/${TAG}"
+
+DL_DIR="$(mktemp -d)"
+curl -fsSLO --output-dir "$DL_DIR" "${BASE}/${ARCHIVE}"
+curl -fsSLO --output-dir "$DL_DIR" "${BASE}/SHA256SUMS"
+(cd "$DL_DIR" && grep -F "  ${ARCHIVE}" SHA256SUMS | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -))
+
+mkdir -p ~/.local/bin
+tar -xzf "${DL_DIR}/${ARCHIVE}" -C ~/.local/bin bleed
+rm -rf "$DL_DIR"
+bleed --help
+```
+
+To **upgrade**:
+- **GitHub Releases:** re-run the snippet above with the new `TAG`.
+- **Nix:** `nix profile upgrade bleed`
+
+</details>
 
 <details>
 <summary><b>Build it yourself</b></summary>
@@ -145,7 +183,7 @@ Measured on Apple Silicon (`--once --ascii`, 6 harnesses, including zstd-compres
 | Warm `30d` | **`~6.6 ms`** |
 | Warm `1y` | **`~6.5 ms`** |
 
-Built with Blood's first-party native TUI stack (`pkg/tui` + `pkg/terminal`, zero GPU/Metal windowing deps, zero C sources). On macOS arm64, the release binary links only `/usr/lib/libSystem.B.dylib`.
+Built with Blood's first-party native TUI stack (`pkg/tui` + `pkg/terminal`, zero GPU/Metal windowing deps, zero C sources). On macOS (`arm64` and `x86_64`), the release binary links only `/usr/lib/libSystem.B.dylib`.
 
 ## More
 
