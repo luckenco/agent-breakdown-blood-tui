@@ -27,6 +27,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           IS_TAG_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
+          set -euo pipefail
           if [[ "$IS_TAG_PUSH" == "true" ]]; then
             RAW_VERSION="${REF_NAME#v}"
           else
@@ -34,7 +35,7 @@ jobs:
           fi
 
           if [[ ! "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release version '$RAW_VERSION' (expected semver like 0.1.0)."
+            echo "::error::Invalid release version '$RAW_VERSION' (expected semver like 0.1.0 or 0.1.0-rc.1)."
             exit 1
           fi
 
@@ -49,10 +50,24 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
+            arch: arm64
+            is_macos: true
+            blood_target: ""
+          - os: macos-latest
+            target: macos-x86_64
+            arch: x86_64
+            is_macos: true
+            blood_target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: linux-x86_64
+            arch: x86_64
+            is_macos: false
+            blood_target: ""
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            arch: arm64
+            is_macos: false
+            blood_target: ""
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -63,24 +78,90 @@ jobs:
           persist-credentials: false
 
       - name: Setup Blood
+        if: matrix.target != 'linux-arm64'
         uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
 
-      - name: Check and test
+      # setup-blood v0.0.28 rejects Linux aarch64 even though Blood publishes linux-arm64 tarballs.
+      - name: Setup Blood (linux-arm64)
+        if: matrix.target == 'linux-arm64'
         run: |
+          set -euo pipefail
+          BLOOD_VERSION="0.0.28"
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+          EXPECTED_SHA256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+
+          if ! grep -Fq "toolchain: \"${BLOOD_VERSION}\"" package.blood; then
+            echo "::error::package.blood toolchain pin no longer matches linux-arm64 workflow version ${BLOOD_VERSION}."
+            exit 1
+          fi
+
+          TMP_TAR="$RUNNER_TEMP/$ARCHIVE"
+          trap 'rm -f "$TMP_TAR"' EXIT
+
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}" \
+            -o "$TMP_TAR"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$TMP_TAR" | sha256sum -c -
+
+          TOOLCHAIN_DIR="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$TOOLCHAIN_DIR" "$HOME/.blood/bin"
+          tar -xzf "$TMP_TAR" -C "$TOOLCHAIN_DIR"
+          printf '%s\n' "anomalyco/blood" > "$TOOLCHAIN_DIR/.source-repo"
+          printf '%s\n' "$EXPECTED_SHA256" > "$TOOLCHAIN_DIR/.archive-sha256"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+
+          printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          printf 'BLOOD_TOOLCHAIN_REPO=anomalyco/blood\n' >> "$GITHUB_ENV"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check and test
+        if: matrix.blood_target == ''
+        run: |
+          set -euo pipefail
           blood check
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
       # Compile before importing signing keys or exposing notarization secrets to build steps.
       - name: Build release binary
+        env:
+          BLOOD_CPU: generic
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          IS_MACOS: ${{ matrix.is_macos }}
         run: |
+          set -euo pipefail
           mkdir -p dist/stage
-          blood build --release -o dist/stage/bleed
+          BUILD_ARGS=(build --release -o dist/stage/bleed)
+          if [[ -n "$BLOOD_TARGET" ]]; then
+            BUILD_ARGS+=(--target "$BLOOD_TARGET")
+          fi
+          blood "${BUILD_ARGS[@]}"
           chmod 755 dist/stage/bleed
-          dist/stage/bleed --help >/dev/null
+
+          if [[ "$IS_MACOS" == "true" ]]; then
+            ACTUAL_ARCH="$(lipo -archs dist/stage/bleed)"
+            if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
+              echo "::error::Expected macOS arch '$EXPECTED_ARCH', got '$ACTUAL_ARCH'."
+              exit 1
+            fi
+
+            # Reject unexpected non-system dylibs so bundled native deps cannot bypass signing.
+            NON_SYSTEM_LIBS="$(otool -L dist/stage/bleed | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+            if [[ -n "$NON_SYSTEM_LIBS" ]]; then
+              echo "::error::Unexpected non-system dynamic libraries linked into bleed:"
+              printf '%s\n' "$NON_SYSTEM_LIBS"
+              exit 1
+            fi
+          fi
+
+          if [[ -z "$BLOOD_TARGET" ]]; then
+            dist/stage/bleed --help >/dev/null
+          fi
 
       - name: Configure Developer ID signing
         id: signing
-        if: matrix.target == 'macos-arm64' && needs.meta.outputs.is_tag == 'true'
+        if: matrix.is_macos && needs.meta.outputs.is_tag == 'true'
         env:
           DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
           DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
@@ -89,6 +170,7 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
+          set -euo pipefail
           for var in \
             DEVELOPER_ID_CERT_P12 \
             DEVELOPER_ID_CERT_PASSWORD \
@@ -135,6 +217,7 @@ jobs:
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Sign and notarize macOS binary
+        id: notarize
         if: steps.signing.outputs.signed == 'true'
         env:
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
@@ -142,8 +225,18 @@ jobs:
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
+          set -euo pipefail
           codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" dist/stage/bleed
           codesign --verify --strict --verbose=2 dist/stage/bleed
+
+          CODESIGN_INFO="$(codesign -dv --verbose=4 dist/stage/bleed 2>&1)"
+          printf '%s\n' "$CODESIGN_INFO"
+          grep -Eq 'flags=.*runtime' <<< "$CODESIGN_INFO"
+          grep -q '^Authority=Developer ID Application:' <<< "$CODESIGN_INFO"
+          grep -q '^Timestamp=' <<< "$CODESIGN_INFO"
+
+          SIGNED_SHA256="$(shasum -a 256 dist/stage/bleed | awk '{print $1}')"
+          printf 'signed_sha256=%s\n' "$SIGNED_SHA256" >> "$GITHUB_OUTPUT"
 
           NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           BIN_ZIP_PATH="$RUNNER_TEMP/bleed-macos.zip"
@@ -176,17 +269,41 @@ jobs:
             exit 1
           fi
 
-      - name: Cleanup signing keychain
-        if: always() && matrix.target == 'macos-arm64'
-        run: security delete-keychain "$RUNNER_TEMP/bleed-signing.keychain-db" 2>/dev/null || true
+      - name: Cleanup signing credentials
+        if: always() && matrix.is_macos
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/bleed-macos.zip"
+          security delete-keychain "$RUNNER_TEMP/bleed-signing.keychain-db" 2>/dev/null || true
 
-      - name: Package release archive and checksum
+      - name: Package and verify release archive
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           TARGET: ${{ matrix.target }}
+          IS_MACOS: ${{ matrix.is_macos }}
+          IS_TAG: ${{ needs.meta.outputs.is_tag }}
+          SIGNED_SHA256: ${{ steps.notarize.outputs.signed_sha256 }}
         run: |
+          set -euo pipefail
           ARCHIVE="bleed-${VERSION}-${TARGET}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/stage bleed
+
+          if [[ "$IS_MACOS" == "true" && "$IS_TAG" == "true" ]]; then
+            if [[ -z "$SIGNED_SHA256" ]]; then
+              echo "::error::Tagged macOS archive cannot be packaged without a signed and notarized binary."
+              exit 1
+            fi
+            VERIFY_DIR="$RUNNER_TEMP/verify-archive"
+            trap 'rm -rf "$VERIFY_DIR"' EXIT
+            mkdir -p "$VERIFY_DIR"
+            tar -xzf "dist/${ARCHIVE}" -C "$VERIFY_DIR"
+            PACKAGED_SHA256="$(shasum -a 256 "$VERIFY_DIR/bleed" | awk '{print $1}')"
+            if [[ "$PACKAGED_SHA256" != "$SIGNED_SHA256" ]]; then
+              echo "::error::Packaged binary SHA-256 ($PACKAGED_SHA256) does not match signed/notarized binary ($SIGNED_SHA256)."
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 "$VERIFY_DIR/bleed"
+          fi
+
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
           else
@@ -220,10 +337,32 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          (cd dist && cat ./*.sha256 > SHA256SUMS && sha256sum -c SHA256SUMS)
+          set -euo pipefail
+          EXPECTED=(
+            "bleed-${VERSION}-macos-arm64.tar.gz"
+            "bleed-${VERSION}-macos-x86_64.tar.gz"
+            "bleed-${VERSION}-linux-x86_64.tar.gz"
+            "bleed-${VERSION}-linux-arm64.tar.gz"
+          )
 
-          FILES=(dist/bleed-*.tar.gz dist/SHA256SUMS)
+          FILES=()
+          for archive in "${EXPECTED[@]}"; do
+            if [[ ! -f "dist/${archive}" || ! -f "dist/${archive}.sha256" ]]; then
+              echo "::error::Missing expected release artifact: ${archive}"
+              exit 1
+            fi
+            FILES+=("dist/${archive}")
+          done
+
+          (
+            cd dist
+            LC_ALL=C cat ./*.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          FILES+=("dist/SHA256SUMS")
+
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$REPO"
           else
