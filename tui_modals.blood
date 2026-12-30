@@ -1,8 +1,5 @@
 namespace bleed
 
-pub const MODAL_BG: Rgb = Rgb { r: 22u8, g: 26u8, b: 34u8 }
-pub const MODAL_ACCENT_RGB: Rgb = Rgb { r: 88u8, g: 166u8, b: 255u8 }
-
 priv fn weekday_short_label(d: std.time.Date) -> str {
     match std.time.weekday(d) {
         .Mon => "Mon"
@@ -143,7 +140,8 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
     let requested = metric_from_idx(s.mode_idx)
     let gm = graph_metric_for_range(range, requested)
     let kind = gm.kind
-    let palette = choose_palette(range, kind, s.group_mode, 6u64)
+    let th = ui_theme_for(s.theme)
+    let palette = choose_palette_for_theme(range, kind, s.group_mode, 6u64, th)
 
     let dt = day_num_to_date(day.day_num)
     let wk = weekday_short_label(dt)
@@ -156,13 +154,13 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
     }
     let title = fit_display_text(title_raw, inner_w, v.width_method)
 
-    let bg = tui_rgb(MODAL_BG)
-    let accent = tui_rgb(MODAL_ACCENT_RGB)
-    let metric_col = tui_rgb(metric_accent_rgb(kind))
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
-    let lbl = tui_rgb(LABEL_RGB)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
-    let cost_col = tui_rgb(metric_accent_rgb(.Cost))
+    let bg = tui_rgb(th.bg_modal)
+    let accent = tui_rgb(th.border_focus)
+    let metric_col = tui_rgb(th.metric_accent(kind))
+    let primary = tui_rgb(th.text_primary)
+    let lbl = tui_rgb(th.text_secondary)
+    let muted = tui_rgb(th.text_muted)
+    let cost_col = tui_rgb(th.metric_accent(.Cost))
 
     let (rows, day_entries, day_total) = collect_day_breakdown(day, kind)
     let has_activity = day.tokens > 0 || day.sessions > 0 || day.messages > 0 || day.total_cost > 0.0
@@ -226,7 +224,7 @@ priv fn draw_day_inspector_modal_for_day(mut v: tui.View<TuiMsg>, s: TuiAppState
         let rem_for_list = if body_budget > rows_used + 1 { body_budget - rows_used - 1 } else { 0 }
 
         if rem_for_list >= 2 {
-            v.divider(foreground: tui_rgb(TUI_BORDER_DIM), background: bg, border: .Single)
+            v.divider(foreground: tui_rgb(th.border_dim), background: bg, border: .Single)
             let list_slots = rem_for_list - 1
 
             if rows.is_empty() {
@@ -426,14 +424,15 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
     let requested = metric_from_idx(s.mode_idx)
     let gm = graph_metric_for_range(range, requested)
     let kind = gm.kind
-    let palette = choose_palette(range, kind, s.group_mode, 6u64)
+    let th = ui_theme_for(s.theme)
+    let palette = choose_palette_for_theme(range, kind, s.group_mode, 6u64, th)
     let (rows_all, total) = group_entries_for_kind(range, kind)
 
-    let bg = tui_rgb(MODAL_BG)
-    let plot_bg = tui_rgb(PLOT_BG)
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
-    let lbl = tui_rgb(LABEL_RGB)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
+    let bg = tui_rgb(th.bg_modal)
+    let plot_bg = tui_rgb(th.bg_plot)
+    let primary = tui_rgb(th.text_primary)
+    let lbl = tui_rgb(th.text_secondary)
+    let muted = tui_rgb(th.text_muted)
 
     if rows_all.is_empty() || row_idx >= rows_all.len() {
         tui.kit.modal(mut v, "model_detail_modal", fit_display_text("Detail", inner_w, v.width_method), tui.Overlay {
@@ -441,7 +440,7 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
             height: .Hug,
             max_height: modal_max_h,
             background: bg,
-            border_color: tui_rgb(MODAL_ACCENT_RGB),
+            border_color: tui_rgb(th.border_focus),
             backdrop: true,
             backdrop_alpha: 110u8,
             trap_focus: true,
@@ -494,7 +493,7 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
         if val > peak_val { peak_val = val }
         daily_bars.push(SparkBar {
             value: val,
-            color: if val > 0.0 { accent_rgb } else { EMPTY_CELL },
+            color: if val > 0.0 { accent_rgb } else { th.empty_cell },
             selected: d.day_num == s.selected_day_num,
             day_num: d.day_num,
         })
@@ -599,9 +598,9 @@ pub fn draw_model_detail_modal(mut v: tui.View<TuiMsg>, s: TuiAppState, row_idx:
             for ry in 0..bar_rows {
                 v.rich(width: .Fill, height: .fixed(1), background: plot_bg) { v =>
                     if needs_ds {
-                        emit_spark_bar_row_spans(mut v, downsampled.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
+                        emit_spark_bar_row_spans(mut v, downsampled.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg, th)
                     } else {
-                        emit_spark_bar_row_spans(mut v, daily_bars.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg)
+                        emit_spark_bar_row_spans(mut v, daily_bars.view_of(), peak_val, inner_w, ry, bar_rows, plot_bg, th)
                     }
                 }
             }
@@ -635,15 +634,16 @@ priv fn emit_help_row(
 }
 
 /// Crisp `?` keybindings overlay (background keys are swallowed by `tui_handle_event_pure` / `tui_state_update`).
-pub fn draw_help_modal(mut v: tui.View<TuiMsg>, _s: TuiAppState) {
+pub fn draw_help_modal(mut v: tui.View<TuiMsg>, s: TuiAppState) {
     let vw = v.width()
     let vh = v.height()
     let (modal_w, modal_max_h, inner_w, body_budget) = modal_clamped_dims(vw, vh, 60u16, 20u16)
 
-    let bg = tui_rgb(MODAL_BG)
-    let accent = tui_rgb(MODAL_ACCENT_RGB)
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
+    let th = ui_theme_for(s.theme)
+    let bg = tui_rgb(th.bg_modal)
+    let accent = tui_rgb(th.border_focus)
+    let primary = tui_rgb(th.text_primary)
+    let muted = tui_rgb(th.text_muted)
 
     tui.kit.modal(mut v, "help_modal", fit_display_text("Keyboard Shortcuts", inner_w, v.width_method), tui.Overlay {
         width: .fixed(modal_w),

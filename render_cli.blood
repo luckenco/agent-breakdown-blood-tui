@@ -18,7 +18,13 @@ priv fn repeat_str(s: str, n: u64) -> str {
     out.to_str() ?? ""
 }
 
-pub fn render_ascii_heatmap(range: RangeData, palette: Palette, requested: Metric, term_cols: u64) -> Vec<str> {
+pub fn render_ascii_heatmap(
+    range: RangeData,
+    palette: Palette,
+    requested: Metric,
+    term_cols: u64,
+    th: UiTheme,
+) -> Vec<str> {
     let start_day = range.start_day_num
     let end_day = range.start_day_num + range.num_days - 1
     let grid_start = start_day - monday_index(day_num_to_date(start_day))
@@ -60,13 +66,13 @@ pub fn render_ascii_heatmap(range: RangeData, palette: Palette, requested: Metri
             let day = range.days[idx]
             let val = day_metric_value(day, metric.kind)
             if !(val > 0.0) {
-                buf.push_str(ansi_fg(EMPTY_CELL, block))
+                buf.push_str(ansi_fg(th.empty_cell, block))
                 if has_sep { buf.push_str(gap_str) }
                 continue
             }
             let hue = day_mixed_color(day, palette, metric.kind)
             let t = if metric.denom > 0.0 { clamp01(std.f64.log1p(val) / metric.denom) } else { 0.0 }
-            let col = mix_rgb(CARD_BG, hue, 0.24 + 0.76 * t)
+            let col = mix_rgb(th.bg_card, hue, 0.24 + 0.76 * t)
             buf.push_str(ansi_fg(col, block))
             if has_sep { buf.push_str(gap_str) }
         }
@@ -80,18 +86,20 @@ priv fn col_header(col_kind: Metric, active_kind: Metric, label: str, width: u64
     if col_kind == active_kind { ansi_bold(padded) } else { padded }
 }
 
-pub fn render_cli_once_ascii(
+pub fn render_cli_once_ascii_themed(
     range: RangeData,
     mode_idx: u64,
     harness_filter: str,
     group_mode: GroupMode,
     term_cols: u64,
+    theme_kind: ThemeKind,
 ) -> str {
+    let th = ui_theme_for(theme_kind)
     let days = range.num_days
     let requested = metric_from_idx(mode_idx)
     let metric = graph_metric_for_range(range, requested)
     let kind = metric.kind
-    let palette = choose_palette(range, kind, group_mode, 6)
+    let palette = choose_palette_for_theme(range, kind, group_mode, 6, th)
 
     // Range tabs
     let rtabs: Vec<str> = []
@@ -118,10 +126,11 @@ pub fn render_cli_once_ascii(
     let group_tabs = std.text.join(gtabs, " ")
 
     let safe_filter = sanitize_display_text(harness_filter)
+    let brand_accent = th.metric_accent(kind)
     let title = if safe_filter == "all" {
-        "bleed (all harnesses)"
+        "${ansi_fg(brand_accent, "▸ bleed")} (all harnesses)"
     } else {
-        "bleed (${safe_filter})"
+        "${ansi_fg(brand_accent, "▸ bleed")} (${safe_filter})"
     }
 
     let lines: Vec<str> = []
@@ -136,7 +145,7 @@ pub fn render_cli_once_ascii(
     let swatches: Vec<str> = []
     for i in 0..palette.ordered_keys.len() {
         let k = palette.ordered_keys[i].clone()
-        let c = palette.key_colors.lookup_str(k) ?? OTHER_RGB
+        let c = palette.key_colors.lookup_str(k) ?? th.other_rgb
         let lbl = sanitize_display_text(swatch_label(k, palette.ordered_keys.view_of()))
         swatches.push("${ansi_fg(c, "●")} ${lbl}")
     }
@@ -150,7 +159,7 @@ pub fn render_cli_once_ascii(
     }
     lines.push("")
 
-    let hm_lines = render_ascii_heatmap(range, palette, requested, term_cols)
+    let hm_lines = render_ascii_heatmap(range, palette, requested, term_cols, th)
     for i in 0..hm_lines.len() {
         lines.push(hm_lines[i].clone())
     }
@@ -193,7 +202,8 @@ pub fn render_cli_once_ascii(
             ansi_dim(pad_left("$0.00", 10))
         }
         let pct: u64 = std.f64.round(normalized_share_ratio(val, rows_all.view_of(), total) * 100.0).to_u64()
-        let share_text = pad_left("${pct}%", 6)
+        let raw_share = pad_left("${pct}%", 6)
+        let share_text = if (th.kind is .Blood) && pct > 50u64 { ansi_fg(BLOOD_RED, raw_share) } else { raw_share }
         let safe_k = sanitize_display_text(k)
         let disp_k = if safe_k.len() > key_w {
             let cut = safe_k.floor_char_boundary(key_w)
@@ -213,4 +223,14 @@ pub fn render_cli_once_ascii(
 
     let joined = std.text.join(lines, "\n")
     "${joined}\n"
+}
+
+pub fn render_cli_once_ascii(
+    range: RangeData,
+    mode_idx: u64,
+    harness_filter: str,
+    group_mode: GroupMode,
+    term_cols: u64,
+) -> str {
+    render_cli_once_ascii_themed(range, mode_idx, harness_filter, group_mode, term_cols, .Blood)
 }

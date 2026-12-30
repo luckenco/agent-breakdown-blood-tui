@@ -1097,7 +1097,13 @@ pub fn group_entries_for_kind(range: RangeData, kind: Metric) -> (Vec<KeyValueF6
     (move entries, eff_total)
 }
 
-pub fn choose_palette(range: RangeData, kind: Metric, group_mode: GroupMode, top_n: u64) -> Palette {
+pub fn choose_palette_for_theme(
+    range: RangeData,
+    kind: Metric,
+    group_mode: GroupMode,
+    top_n: u64,
+    th: UiTheme,
+) -> Palette {
     let (sorted, _) = group_entries_for_kind(range, kind)
     let limit = if sorted.len() < top_n { sorted.len() } else { top_n }
     let ordered_keys: Vec<str> = Vec.with_capacity(limit)
@@ -1105,18 +1111,22 @@ pub fn choose_palette(range: RangeData, kind: Metric, group_mode: GroupMode, top
     for i in 0..limit {
         let k = sorted[i].key.clone()
         ordered_keys.push(k.clone())
-        let c = if group_mode is .Harness {
-            harness_color(k) ?? PALETTE_COLORS[i % 6]
+        let c = if (th.kind is .Classic) && (group_mode is .Harness) {
+            th.harness_color(k) ?? th.palette[i % 6]
         } else {
-            PALETTE_COLORS[i % 6]
+            th.palette[i % 6]
         }
         key_colors.insert(k, c)
     }
     Palette {
         key_colors: move key_colors,
-        other_color: OTHER_RGB,
+        other_color: th.other_rgb,
         ordered_keys: move ordered_keys,
     }
+}
+
+pub fn choose_palette(range: RangeData, kind: Metric, group_mode: GroupMode, top_n: u64) -> Palette {
+    choose_palette_for_theme(range, kind, group_mode, top_n, ui_theme_for(.Blood))
 }
 
 pub fn day_mixed_color(day: RangeDay, palette: Palette, kind: Metric) -> Rgb {

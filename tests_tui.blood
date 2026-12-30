@@ -174,7 +174,7 @@ test "tui wide 120x38 renders full dashboard with zero layout or frame errors" {
     assert app.contains("TOKENS")
     assert app.contains("SESSIONS")
     assert app.contains("MESSAGES")
-    assert app.contains("API-EQUIV COST")
+    assert app.contains("API EQUIVALENT COST")
     assert app.contains("Activity")
     assert app.contains("Daily Trend")
     assert app.contains("mix")
@@ -509,7 +509,8 @@ test "tui B10 heatmap RGB, model-less tint, exact month-boundary column, and 1y 
     let pal30 = choose_palette(range30, .Tokens, .Model, 6)
     let (ax, ay, _) = qa_indep_30d_cell(range30, s.hm_rect, false, active_day)
     let fg_act = terminal.unpack_fg(terminal.cell(app.rt.grid, ax.to_u64(), ay.to_u64()).b)
-    let expected_act = mix_rgb(TUI_BG_CARD, pal30.key_colors.get("openai/gpt-6.2-sol") ?? PALETTE_COLORS[0], 1.0)
+    let bg_card = ui_theme_for(.Blood).bg_card
+    let expected_act = mix_rgb(bg_card, pal30.key_colors.get("openai/gpt-6.2-sol") ?? PALETTE_COLORS[0], 1.0)
     assert fg_act is terminal.Color.Rgb { .. }
     if fg_act is terminal.Color.Rgb { r, g, b } {
         assert r == expected_act.r && g == expected_act.g && b == expected_act.b
@@ -518,7 +519,7 @@ test "tui B10 heatmap RGB, model-less tint, exact month-boundary column, and 1y 
     // Active model-less day in Tokens mode renders subdued OTHER_RGB (NOT EMPTY_CELL!)
     let (mx, my, _) = qa_indep_30d_cell(range30, s.hm_rect, false, modelless_day)
     let fg_ml = terminal.unpack_fg(terminal.cell(app.rt.grid, mx.to_u64(), my.to_u64()).b)
-    let expected_ml = mix_rgb(TUI_BG_CARD, pal30.other_color, 0.34)
+    let expected_ml = mix_rgb(bg_card, pal30.other_color, 0.34)
     assert fg_ml is terminal.Color.Rgb { .. }
     if fg_ml is terminal.Color.Rgb { r, g, b } {
         assert r == expected_ml.r && g == expected_ml.g && b == expected_ml.b
@@ -578,9 +579,10 @@ test "tui B10 sparkline edge cases: all-zero, $12345.67 compact axis, NaN/Inf, a
 
     let r_zero = s_zero.ranges.get(1)
     let p_zero = choose_palette(r_zero, .Tokens, .Harness, 6)
-    let _ = app.draw { mut v => draw_sparkline_panel(mut v, r_zero, p_zero, .Tokens, today, 36u16, 0u16) }
+    let th = ui_theme_for(.Blood)
+    let _ = app.draw { mut v => draw_sparkline_panel(mut v, r_zero, p_zero, .Tokens, today, 36u16, 0u16, th) }
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
-    let _ = app.draw { mut v => draw_sparkline_panel(mut v, r_zero, p_zero, .Tokens, today, 36u16, 1u16) }
+    let _ = app.draw { mut v => draw_sparkline_panel(mut v, r_zero, p_zero, .Tokens, today, 36u16, 1u16, th) }
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 
     let s_cost = make_tui_state([
@@ -637,7 +639,8 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, exact +unat
     assert mwidths[0] == 10u64 && mwidths[1] == 90u64
 
     let app_tight = tui.TestApp.new<TuiMsg>(32u16, 4u16)
-    let _ = app_tight.draw { mut v => draw_share_bar_panel(mut v, mr.r30, mpal, .Sessions, 32u16) }
+    let th = ui_theme_for(.Blood)
+    let _ = app_tight.draw { mut v => draw_share_bar_panel(mut v, mr.r30, mpal, .Sessions, 32u16, th) }
     assert app_tight.contains("+unattr")
 
     let many_models: Vec<ModelDayStats> = []
@@ -656,7 +659,7 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, exact +unat
     let rm = build_all_ranges(s_many, today, "all", .Model)
     let pm = choose_palette(rm.r30, .Tokens, .Model, 6)
     let app_wide = tui.TestApp.new<TuiMsg>(80u16, 4u16)
-    let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rm.r30, pm, .Tokens, 80u16) }
+    let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rm.r30, pm, .Tokens, 80u16, th) }
     assert app_wide.contains("more")
 
     // Huge [1e308, 1e308] MUST emit TWO exact "50%" entries and ZERO "100%"!
@@ -678,7 +681,7 @@ test "tui B10 hamilton and share legend overflow: 99.8/0.1/0.1, 1+9, exact +unat
     }]
     let rh = build_all_ranges(s_huge, today, "all", .Model)
     let ph = choose_palette(rh.r30, .Cost, .Model, 6)
-    let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rh.r30, ph, .Cost, 80u16) }
+    let _ = app_wide.draw { mut v => draw_share_bar_panel(mut v, rh.r30, ph, .Cost, 80u16, th) }
     let legend_line = app_wide.row(1u64)
     assert qa_count_substr(legend_line, "50%") == 2u64
     assert !legend_line.contains("100%")
@@ -807,4 +810,51 @@ test "tui unicode CJK emoji and control char sanitization stay within 80x24 widt
         assert !line.contains("\u{001B}") && !line.contains("\u{202E}") && !line.contains("\u{2028}")
     }
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "theme CLI flag parsing, persistence round-trip, and hidden t toggle in TUI" {
+    let (e1, o1) = parse_cli_args(["30d", "--theme", "classic"])
+    assert e1 is .None && o1.theme is .Some(.Classic)
+    let (e2, o2) = parse_cli_args(["--theme", "BLOOD"])
+    assert e2 is .None && o2.theme is .Some(.Blood)
+    let (e3, _) = parse_cli_args(["--theme", "neon"])
+    assert e3 is .Some(_)
+
+    // Persistence round-trip via temporary config path
+    provide { std.sys.Host } {
+        let tmp_path = "/tmp/bleed-test-theme-pref/theme"
+        save_theme_to_path(tmp_path, .Classic)
+        assert load_saved_theme_from_path(tmp_path) is .Some(.Classic)
+        save_theme_to_path(tmp_path, .Blood)
+        assert load_saved_theme_from_path(tmp_path) is .Some(.Blood)
+        let _ = std.sys.Fs.remove(tmp_path) catch { std.sys.IoError { .. } => {} }
+        let _ = std.sys.Fs.remove("/tmp/bleed-test-theme-pref") catch { std.sys.IoError { .. } => {} }
+    }
+
+    // Hidden `t` key toggles Blood <-> Classic, marks theme_dirty, and never advertises `t` in footer bar
+    let today: i64 = 20445
+    let s = make_tui_state(qa_sample_sessions(today), today, 1, 3, "all", .Harness, .None, false)
+    assert s.theme is .Blood && !s.theme_dirty
+
+    let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert !app.row(35u64).contains("t theme")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    let ev_t = terminal.Event.Key { code: 't', mods: 0u8, kind: terminal.KEY_PRESS }
+    let (act1, want_ref1) = tui_handle_event_pure(mut s, ev_t)
+    assert act1 is .Redraw && !want_ref1
+    assert s.theme is .Classic && s.theme_dirty && s.status_msg == "Theme: classic"
+
+    let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
+    assert app.contains("Theme: classic")
+    assert !app.row(35u64).contains("t theme")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    // Toggle back to Blood
+    s.theme_dirty = false
+    let (act2, _) = tui_handle_event_pure(mut s, ev_t)
+    assert act2 is .Redraw && (s.theme is .Blood) && s.theme_dirty && s.status_msg == "Theme: blood"
 }

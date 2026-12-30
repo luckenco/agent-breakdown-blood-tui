@@ -1,11 +1,5 @@
 namespace bleed
 
-pub const PLOT_BG: Rgb = Rgb { r: 15u8, g: 18u8, b: 24u8 }
-pub const STRIP_BG: Rgb = Rgb { r: 24u8, g: 28u8, b: 36u8 }
-pub const TEXT_PRIMARY_RGB: Rgb = TUI_TEXT_PRIMARY
-pub const TEXT_MUTED_RGB: Rgb = TUI_TEXT_MUTED
-pub const CURSOR_RGB: Rgb = Rgb { r: 255u8, g: 255u8, b: 255u8 }
-
 pub fn metric_short_label(kind: Metric) -> str {
     match kind {
         .Tokens => "tok"
@@ -239,13 +233,14 @@ priv fn eval_heat_cell(
     kind: Metric,
     denom: f64,
     selected_day_num: i64,
+    th: UiTheme,
 ) -> HeatCell {
     if cell_day < start_day || cell_day > end_day {
-        return HeatCell { in_range: false, rgb: TUI_BG_CARD, selected: false }
+        return HeatCell { in_range: false, rgb: th.bg_card, selected: false }
     }
     let idx = (cell_day - start_day).to_u64()
     if idx >= range.days.len() {
-        return HeatCell { in_range: false, rgb: TUI_BG_CARD, selected: false }
+        return HeatCell { in_range: false, rgb: th.bg_card, selected: false }
     }
     let day = range.days[idx]
     let val = day_metric_value(day, kind)
@@ -254,16 +249,16 @@ priv fn eval_heat_cell(
     if !(std.f64.is_finite(val) && val > 0.0) {
         if has_any_activity {
             // Active day with zero selected-metric value (e.g. model-less session in Tokens mode):
-            // render in subdued OTHER_RGB so it remains distinct from truly empty days.
-            let subdued = mix_rgb(TUI_BG_CARD, palette.other_color, 0.34)
+            // render in subdued other_color so it remains distinct from truly empty days.
+            let subdued = mix_rgb(th.bg_card, palette.other_color, 0.34)
             return HeatCell { in_range: true, rgb: subdued, selected: is_sel }
         }
-        return HeatCell { in_range: true, rgb: EMPTY_CELL, selected: is_sel }
+        return HeatCell { in_range: true, rgb: th.empty_cell, selected: is_sel }
     }
-    // `day_mixed_color` returns `palette.other_color` (`OTHER_RGB`) for active model-less days.
+    // `day_mixed_color` returns `palette.other_color` for active model-less days.
     let hue = day_mixed_color(day, palette, kind)
     let t = if std.f64.is_finite(denom) && denom > 0.0 { clamp01(std.f64.log1p(val) / denom) } else { 0.0 }
-    let mixed = mix_rgb(TUI_BG_CARD, hue, 0.28 + 0.72 * t)
+    let mixed = mix_rgb(th.bg_card, hue, 0.28 + 0.72 * t)
     HeatCell { in_range: true, rgb: mixed, selected: is_sel }
 }
 
@@ -357,12 +352,12 @@ priv fn build_month_header(
     (out.to_str() ?? "", last_end_col)
 }
 
-priv fn emit_legend_spans(mut v: tui.View<TuiMsg>, accent: Rgb) {
-    let muted = tui_rgb(TEXT_MUTED_RGB)
-    let bg = tui_rgb(TUI_BG_CARD)
-    let c0 = tui_rgb(EMPTY_CELL)
-    let c1 = tui_rgb(mix_rgb(TUI_BG_CARD, accent, 0.35))
-    let c2 = tui_rgb(mix_rgb(TUI_BG_CARD, accent, 0.68))
+priv fn emit_legend_spans(mut v: tui.View<TuiMsg>, accent: Rgb, th: UiTheme) {
+    let muted = tui_rgb(th.text_muted)
+    let bg = tui_rgb(th.bg_card)
+    let c0 = tui_rgb(th.empty_cell)
+    let c1 = tui_rgb(mix_rgb(th.bg_card, accent, 0.35))
+    let c2 = tui_rgb(mix_rgb(th.bg_card, accent, 0.68))
     let c3 = tui_rgb(accent)
     v.span("Less ", .{ foreground: muted, background: bg })
     v.span("■", .{ foreground: c0, background: bg })
@@ -373,10 +368,6 @@ priv fn emit_legend_spans(mut v: tui.View<TuiMsg>, accent: Rgb) {
 }
 
 /// Truecolor calendar heatmap panel.
-/// - `compact == true` (`80x24`): `height: .fixed(7)` rounded card (1 month/legend row + 4 half-block `▀`/`▄` rows).
-/// - `compact == false` (wide): `height: .fixed(11)` rounded card (1 title/legend row + 1 month row + 7 full-block `█` rows).
-/// - Automatically slices/pans `1y` when `avail_cols` is narrow so `selected_day_num` stays visible.
-/// - Renders active model-less days in `OTHER_RGB` and highlights `selected_day_num` in `CURSOR_RGB`.
 pub fn draw_heatmap_panel(
     mut v: tui.View<TuiMsg>,
     range: RangeData,
@@ -385,17 +376,18 @@ pub fn draw_heatmap_panel(
     selected_day_num: i64,
     avail_cols: u16,
     compact: bool,
+    th: UiTheme,
 ) {
     let gm = graph_metric_for_range(range, requested)
     let kind = gm.kind
     let denom = gm.denom
-    let accent = metric_accent_rgb(kind)
+    let accent = th.metric_accent(kind)
     let card_h: u16 = if compact { 7u16 } else { 11u16 }
-    let bg = tui_rgb(TUI_BG_CARD)
-    let border_col = tui_rgb(TUI_BORDER_DIM)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
-    let lbl_col = tui_rgb(TUI_TEXT_SECONDARY)
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
+    let bg = tui_rgb(th.bg_card)
+    let border_col = tui_rgb(th.border_dim)
+    let muted = tui_rgb(th.text_muted)
+    let lbl_col = tui_rgb(th.text_secondary)
+    let primary = tui_rgb(th.text_primary)
 
     let g = compute_heatmap_geometry(range, selected_day_num, avail_cols, compact)
 
@@ -444,12 +436,12 @@ pub fn draw_heatmap_panel(
                     v.span(sel_badge, .{ foreground: tui_rgb(accent), background: bg })
                     let pad = g.inner_w - title_w - sel_w - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
-                    emit_legend_spans(mut v, accent)
+                    emit_legend_spans(mut v, accent, th)
                 } else if g.inner_w >= title_w + legend_w + 1 {
                     v.span(title_str, .{ foreground: primary, background: bg, bold: true })
                     let pad = g.inner_w - title_w - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
-                    emit_legend_spans(mut v, accent)
+                    emit_legend_spans(mut v, accent, th)
                 } else {
                     let fitted = fit_display_text(title_str, g.inner_w, v.width_method)
                     v.span(fitted, .{ foreground: primary, background: bg, bold: true })
@@ -479,16 +471,16 @@ pub fn draw_heatmap_panel(
                         }
                         let w = g.week_start_idx + col_w
                         let d_num = g.grid_start + (w.to_i64() * 7) + row
-                        let cell = eval_heat_cell(d_num, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
+                        let cell = eval_heat_cell(d_num, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num, th)
                         if !cell.in_range {
                             v.span(repeat_ascii(' ', g.cell_w), .{ foreground: bg, background: bg })
                         } else if cell.selected {
                             if g.cell_w >= 3 {
-                                v.span("█", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("█", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                                 v.span(repeat_glyph("█", g.cell_w - 2), .{ foreground: tui_rgb(cell.rgb), background: bg })
-                                v.span("█", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("█", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                             } else {
-                                v.span(repeat_glyph("█", g.cell_w), .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span(repeat_glyph("█", g.cell_w), .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                             }
                         } else {
                             v.span(repeat_glyph("█", g.cell_w), .{ foreground: tui_rgb(cell.rgb), background: bg })
@@ -516,7 +508,7 @@ pub fn draw_heatmap_panel(
                     v.span(months_prefix, .{ foreground: lbl_col, background: bg })
                     let pad = g.inner_w - g.label_w - prefix_len - legend_w
                     v.span(repeat_ascii(' ', pad), .{ foreground: muted, background: bg })
-                    emit_legend_spans(mut v, accent)
+                    emit_legend_spans(mut v, accent, th)
                 } else {
                     v.span(full_months, .{ foreground: lbl_col, background: bg })
                 }
@@ -535,17 +527,17 @@ pub fn draw_heatmap_panel(
                         }
                         let w = g.week_start_idx + col_w
                         let top_d = g.grid_start + (w.to_i64() * 7) + r_top
-                        let top = eval_heat_cell(top_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
+                        let top = eval_heat_cell(top_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num, th)
                         let bot = if r_bot < 7 {
                             let bot_d = g.grid_start + (w.to_i64() * 7) + r_bot
-                            eval_heat_cell(bot_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num)
+                            eval_heat_cell(bot_d, g.start_day, g.end_day, range, palette, kind, denom, selected_day_num, th)
                         } else {
-                            HeatCell { in_range: false, rgb: TUI_BG_CARD, selected: false }
+                            HeatCell { in_range: false, rgb: th.bg_card, selected: false }
                         }
 
                         if top.in_range && bot.in_range {
-                            let tc = if top.selected { CURSOR_RGB } else { top.rgb }
-                            let bc = if bot.selected { CURSOR_RGB } else { bot.rgb }
+                            let tc = if top.selected { th.cursor_rgb } else { top.rgb }
+                            let bc = if bot.selected { th.cursor_rgb } else { bot.rgb }
                             if (top.selected || bot.selected) && g.cell_w >= 3 {
                                 v.span("▀", .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
                                 v.span(repeat_glyph("▀", g.cell_w - 2), .{ foreground: tui_rgb(top.rgb), background: tui_rgb(bot.rgb) })
@@ -554,20 +546,20 @@ pub fn draw_heatmap_panel(
                                 v.span(repeat_glyph("▀", g.cell_w), .{ foreground: tui_rgb(tc), background: tui_rgb(bc) })
                             }
                         } else if top.in_range {
-                            let tc = if top.selected { CURSOR_RGB } else { top.rgb }
+                            let tc = if top.selected { th.cursor_rgb } else { top.rgb }
                             if top.selected && g.cell_w >= 3 {
-                                v.span("▀", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("▀", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                                 v.span(repeat_glyph("▀", g.cell_w - 2), .{ foreground: tui_rgb(top.rgb), background: bg })
-                                v.span("▀", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("▀", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                             } else {
                                 v.span(repeat_glyph("▀", g.cell_w), .{ foreground: tui_rgb(tc), background: bg })
                             }
                         } else if bot.in_range {
-                            let bc = if bot.selected { CURSOR_RGB } else { bot.rgb }
+                            let bc = if bot.selected { th.cursor_rgb } else { bot.rgb }
                             if bot.selected && g.cell_w >= 3 {
-                                v.span("▄", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("▄", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                                 v.span(repeat_glyph("▄", g.cell_w - 2), .{ foreground: tui_rgb(bot.rgb), background: bg })
-                                v.span("▄", .{ foreground: tui_rgb(CURSOR_RGB), background: bg })
+                                v.span("▄", .{ foreground: tui_rgb(th.cursor_rgb), background: bg })
                             } else {
                                 v.span(repeat_glyph("▄", g.cell_w), .{ foreground: tui_rgb(bc), background: bg })
                             }
@@ -784,10 +776,11 @@ pub fn emit_spark_bar_row_spans(
     ry: u64,
     bar_rows: u64,
     plot_bg: ui.tokens.PackedColor,
+    th: UiTheme,
 ) {
     if plot_w == 0 || bar_rows == 0 { return }
-    let empty_col = tui_rgb(EMPTY_CELL)
-    let cursor_col = tui_rgb(CURSOR_RGB)
+    let empty_col = tui_rgb(th.empty_cell)
+    let cursor_col = tui_rgb(th.cursor_rgb)
     if bars.len == 0 {
         v.span(repeat_ascii(' ', plot_w), .{ foreground: empty_col, background: plot_bg })
         return
@@ -839,12 +832,11 @@ pub fn emit_spark_bar_row_spans(
     } else {
         // Fallback if called directly without pre-downsampling.
         let sampled = downsample_spark_bars(bars, plot_w)
-        emit_spark_bar_row_spans(mut v, sampled.view_of(), finite_max, plot_w, ry, bar_rows, plot_bg)
+        emit_spark_bar_row_spans(mut v, sampled.view_of(), finite_max, plot_w, ry, bar_rows, plot_bg, th)
     }
 }
 
 /// Peak-preserving daily/weekly eighth-block sparkline card.
-/// Height matches heatmap card cleanly: `bar_rows + 3` (2 rounded borders + 1 header row + `bar_rows` plot rows).
 pub fn draw_sparkline_panel(
     mut v: tui.View<TuiMsg>,
     range: RangeData,
@@ -853,15 +845,16 @@ pub fn draw_sparkline_panel(
     selected_day_num: i64,
     avail_cols: u16,
     bar_rows: u16,
+    th: UiTheme,
 ) {
     if bar_rows == 0 { return }
     let gm = graph_metric_for_range(range, requested)
     let kind = gm.kind
-    let bg = tui_rgb(TUI_BG_CARD)
-    let plot_bg = tui_rgb(PLOT_BG)
-    let border_col = tui_rgb(TUI_BORDER_DIM)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
+    let bg = tui_rgb(th.bg_card)
+    let plot_bg = tui_rgb(th.bg_plot)
+    let border_col = tui_rgb(th.border_dim)
+    let muted = tui_rgb(th.text_muted)
+    let primary = tui_rgb(th.text_primary)
     let card_h: u16 = bar_rows + 3u16
     let inner_w: u64 = if avail_cols > 4 { avail_cols.to_u64() - 4 } else { 0 }
 
@@ -943,9 +936,9 @@ pub fn draw_sparkline_panel(
                     v.span(axis_txt, .{ foreground: muted, background: bg })
                 }
                 if needs_ds {
-                    emit_spark_bar_row_spans(mut v, downsampled.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
+                    emit_spark_bar_row_spans(mut v, downsampled.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg, th)
                 } else {
-                    emit_spark_bar_row_spans(mut v, raw_bars.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg)
+                    emit_spark_bar_row_spans(mut v, raw_bars.view_of(), max_val, geom.plot_w, ry, b_rows, plot_bg, th)
                 }
             }
         }
@@ -971,11 +964,12 @@ pub fn draw_share_bar_panel(
     palette: Palette,
     kind: Metric,
     avail_cols: u16,
+    th: UiTheme,
 ) {
-    let strip_bg = tui_rgb(STRIP_BG)
-    let muted = tui_rgb(TEXT_MUTED_RGB)
-    let primary = tui_rgb(TEXT_PRIMARY_RGB)
-    let empty_col = tui_rgb(EMPTY_CELL)
+    let strip_bg = tui_rgb(th.bg_strip)
+    let muted = tui_rgb(th.text_muted)
+    let primary = tui_rgb(th.text_primary)
+    let empty_col = tui_rgb(th.empty_cell)
     let inner_w: u64 = if avail_cols > 2 { avail_cols.to_u64() - 2 } else { 0 }
 
     let (rows_all, _) = group_entries_for_kind(range, kind)

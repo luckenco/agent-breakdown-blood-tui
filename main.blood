@@ -80,6 +80,15 @@ pub fn parse_cli_args(args: [str]) -> (Option<str>, CliOptions) {
             i += 1
             opts.sessions_dir = .Some(args[i].clone())
             opts.harness_filter = "pi"
+        } else if arg == "--theme" {
+            if is_missing_flag_value(args, i + 1) {
+                return (.Some("missing value for --theme (expected blood or classic)"), opts)
+            }
+            i += 1
+            match parse_theme_kind(args[i]) {
+                .Some(tk) => { opts.theme = .Some(tk) }
+                .None => { return (.Some("invalid value for --theme: ${args[i]} (expected blood or classic)"), opts) }
+            }
         } else {
             return (.Some("unknown argument: ${arg}"), opts)
         }
@@ -104,6 +113,7 @@ priv fn help_text() -> str {
         "  --ascii                                                   Print ANSI block snapshot and exit",
         "  --once                                                    Non-interactive snapshot and exit",
         "  --sessions-dir <dir>                                      Override Pi sessions directory",
+        "  --theme <blood|classic>                                   Color theme (default: saved or blood)",
         "  --no-cache                                                Bypass disk cache and re-scan all sources",
         "  -h, --help                                                Show this help message",
     ]
@@ -142,13 +152,15 @@ pub fn main() -> u8 {
             return write_stdout_checked(help_text())
         }
 
+        let theme_kind = resolve_initial_theme(opts.theme)
+
         // `--once`, `--ascii`, or non-TTY stdin/stdout: print exact CLI text/ANSI breakdown and exit cleanly.
         let interactive_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
         if opts.once || opts.ascii_mode || !interactive_tty {
             let range = load_cli_range(
                 opts.sessions_dir, opts.no_cache, RANGE_DAYS[opts.range_idx], opts.harness_filter, opts.group_mode,
             )
-            let out = render_cli_once_ascii(range, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
+            let out = render_cli_once_ascii_themed(range, opts.mode_idx, opts.harness_filter, opts.group_mode, 96, theme_kind)
             return write_stdout_checked(out)
         }
 
@@ -165,6 +177,7 @@ pub fn main() -> u8 {
             opts.sessions_dir,
             opts.no_cache,
         )
+        app_state.theme = theme_kind
         run_tui_app(mut app_state)
     }
 }
