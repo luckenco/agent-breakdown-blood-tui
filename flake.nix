@@ -1,5 +1,5 @@
 {
-  description = "Pure-Blood terminal dashboard for analyzing AI coding agent usage across local harnesses";
+  description = "Pure-Blood terminal breakdown of AI coding agent traces and costs";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -45,7 +45,7 @@
           };
         in
         pkgs.clangStdenv.mkDerivation {
-          pname = "agent-breakdown-blood-tui";
+          pname = "bleed";
           version = "0.1.0";
 
           src = lib.fileset.toSource {
@@ -100,7 +100,7 @@
             export XDG_CACHE_HOME="$TMPDIR/cache"
             export BLOOD_TOOLCHAIN=local
             export BLOOD_CC="${pkgs.clangStdenv.cc}/bin/clang"
-            (cd "$TMPDIR/ws" && "$TMPDIR/blood-toolchain/blood" build agent_breakdown_blood_tui.main --release -o "$TMPDIR/agent-breakdown")
+            (cd "$TMPDIR/ws" && "$TMPDIR/blood-toolchain/blood" build bleed.main --release -o "$TMPDIR/bleed")
 
             runHook postBuild
           '';
@@ -108,15 +108,15 @@
           installPhase = ''
             runHook preInstall
 
-            install -Dm755 "$TMPDIR/agent-breakdown" "$out/bin/agent-breakdown"
+            install -Dm755 "$TMPDIR/bleed" "$out/bin/bleed"
 
             runHook postInstall
           '';
 
           meta = {
-            description = "Pure-Blood terminal dashboard for analyzing AI coding agent usage across local harnesses";
-            homepage = "https://github.com/luckenco/agent-breakdown-blood-tui";
-            mainProgram = "agent-breakdown";
+            description = "Pure-Blood terminal breakdown of AI coding agent traces and costs";
+            homepage = "https://github.com/luckenco/bleed";
+            mainProgram = "bleed";
             inherit platforms;
           };
         };
@@ -131,13 +131,12 @@
         in
         {
           default = pkg;
-          agent-breakdown = pkg;
-          agent-breakdown-blood-tui = pkg;
+          bleed = pkg;
         }
       );
 
       overlays.default = final: _prev: {
-        agent-breakdown = mkPackage final;
+        bleed = mkPackage final;
       };
     };
 }

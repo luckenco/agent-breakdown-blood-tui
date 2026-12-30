@@ -1,8 +1,8 @@
 Package {
-    name: "agent_breakdown_blood_tui"
+    name: "bleed"
     version: "0.1.0"
     toolchain: "0.0.28"
-    entry: "agent_breakdown_blood_tui.main"
+    entry: "bleed.main"
     ffi: Ffi {}
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },

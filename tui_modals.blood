@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 pub const MODAL_BG: Rgb = Rgb { r: 22u8, g: 26u8, b: 34u8 }
 pub const MODAL_ACCENT_RGB: Rgb = Rgb { r: 88u8, g: 166u8, b: 255u8 }

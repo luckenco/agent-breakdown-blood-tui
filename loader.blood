@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 pub struct LoadedDataset {
     pub today_day_num: i64

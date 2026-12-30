@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 test "CodexChunkScanner handles split escapes, split literals, split CRLF, EOF flush, and chronological order" {
     let line1 = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":100,\"input_tokens\":80,\"cached_input_tokens\":20,\"output_tokens\":20}}}}"

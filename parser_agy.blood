@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv struct AgyTurn {
     pub ms: Option<i64>

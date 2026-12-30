@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 pub struct RangeDay {
     pub day_num: i64

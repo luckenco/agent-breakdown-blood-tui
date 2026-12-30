@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 /// Hard per-line memory ceiling (64 MiB) for streaming JSONL/zstd scanners.
 pub const MAX_LINE_BYTES: u64 = 67_108_864

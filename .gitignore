@@ -1,5 +1,5 @@
 .blood/
 target/
-agent-breakdown-blood-tui
-*.png
+/bleed
+/agent-breakdown-blood-tui
 result

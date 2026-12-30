@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 /// Modal overlay active in the interactive TUI.
 @derive(Copy, Eq, Show)
@@ -595,7 +595,7 @@ priv fn draw_header_bar(
     let r_short: [str; 4] = ["7d", "30d", "90d", "1y"]
 
     v.row_keyed("header", width: .Fill, height: .fixed(1), gap: if vw < 24 { 0u8 } else { 1u8 }, align: .Center, clip: true) { v =>
-        let title_txt = if vw < 16 { "AB" } else if vw < 28 { "Usage" } else if tiny { "Breakdown" } else { "Agent Breakdown" }
+        let title_txt = if vw < 14 { "bl" } else if vw < 24 || tiny { "bleed" } else { "▸ bleed" }
         v.text(title_txt, foreground: fg_primary, bold: true)
         if vw >= 24 {
             v.row_keyed("scope", width: .Hug, height: .fixed(1), background: tui_rgb(TUI_BG_PILL_ACTIVE), padding: .x(1)) { v =>
@@ -1078,13 +1078,13 @@ pub fn run_tui_app(mut state: TuiAppState) -> u8 needs {
     let cfg = tui.RunConfig {
         alt_screen: true,
         mouse: true,
-        title: "agent-breakdown",
+        title: "bleed",
     }
     let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     if !wch.is_open() {
-        std.sys.Stdio.eprintln("agent-breakdown-blood-tui: failed to open terminal wake channel (status=${wch.status()})")
+        std.sys.Stdio.eprintln("bleed: failed to open terminal wake channel (status=${wch.status()})")
         return 1u8
     }
     let rx_ch = std.sync.Channel.new<TuiMsg>(32u64)

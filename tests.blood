@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 test "pricing fallback, suffix stripping, and tiered rates match spec" {
     let cat = build_fallback_pricing()
@@ -600,7 +600,7 @@ test "Stage 1 pkg/tui TestApp smoke: draw, range/metric switch, drill-down, Esc 
     let state = make_tui_state([s1, s2], today, 1, 0, "all", .Harness, .None, false)
     let app = tui.TestApp.new<TuiMsg>(100u16, 28u16)
     let _ = app.draw { mut v => draw_tui_app(mut state, mut v) }
-    assert app.contains("Agent Breakdown")
+    assert app.contains("bleed")
     assert app.contains("TOKENS")
     assert app.contains("antigravity")
     assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()

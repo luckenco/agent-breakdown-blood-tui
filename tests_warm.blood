@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 test "dir_stamp_is_fresh rejects same-tick, future, and coarse recent stamps" {
     let now_ns: i64 = 1_700_000_010_500_000_000

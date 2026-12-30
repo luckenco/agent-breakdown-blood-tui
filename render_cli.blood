@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv fn ansi_fg(rgb: Rgb, text: str) -> str {
     "\x1b[38;2;${rgb.r};${rgb.g};${rgb.b}m${text}\x1b[0m"
@@ -119,9 +119,9 @@ pub fn render_cli_once_ascii(
 
     let safe_filter = sanitize_display_text(harness_filter)
     let title = if safe_filter == "all" {
-        "Agent Usage Breakdown (all harnesses)"
+        "bleed (all harnesses)"
     } else {
-        "Agent Usage Breakdown (${safe_filter})"
+        "bleed (${safe_filter})"
     }
 
     let lines: Vec<str> = []

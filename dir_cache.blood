@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv const DIR_CACHE_MAGIC: str = "ABDC"
 priv const DIR_CACHE_VERSION: u8 = 3

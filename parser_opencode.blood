@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv fn oc_val_str(v: Option<view bsqlite.OwnedVal>) -> Option<str> {
     let .Some(val) = v else { return .None }

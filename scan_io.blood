@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 pub const SCAN_READ_CAP: u64 = 524_288
 pub const SCAN_LINE_CAP: u64 = 8_192

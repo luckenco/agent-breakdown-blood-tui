@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv fn normalize_harness_arg(raw: str) -> str {
     let lower = to_ascii_lower(raw)
@@ -95,7 +95,7 @@ pub fn parse_cli_args(args: [str]) -> (Option<str>, CliOptions) {
 
 priv fn help_text() -> str {
     let lines: Vec<str> = [
-        "Usage: agent-breakdown-blood-tui [7d|30d|90d|1y] [options]",
+        "Usage: bleed [7d|30d|90d|1y] [options]",
         "",
         "Options:",
         "  --harness <all|pi|codex|antigravity|claude|omp|opencode>  Filter harnesses (comma-separated)",
@@ -116,7 +116,7 @@ priv fn write_stdout_checked(text: str) -> u8 needs { std.sys.Stdio } {
         .Ok(_) => 0u8
         .Err(e) => {
             if e.kind is .BrokenPipe { return 0u8 }
-            std.sys.Stdio.eprintln("agent-breakdown-blood-tui: failed to write stdout")
+            std.sys.Stdio.eprintln("bleed: failed to write stdout")
             1u8
         }
     }
@@ -135,7 +135,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let (err_opt, opts) = parse_cli_args(args.view_of())
         if err_opt is .Some(msg) {
-            std.sys.Stdio.eprintln("agent-breakdown-blood-tui: ${msg}")
+            std.sys.Stdio.eprintln("bleed: ${msg}")
             return 2u8
         }
         if opts.show_help {

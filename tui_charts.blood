@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 pub const PLOT_BG: Rgb = Rgb { r: 15u8, g: 18u8, b: 24u8 }
 pub const STRIP_BG: Rgb = Rgb { r: 24u8, g: 28u8, b: 36u8 }

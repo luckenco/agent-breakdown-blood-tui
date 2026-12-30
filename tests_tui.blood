@@ -1,4 +1,4 @@
-namespace agent_breakdown_blood_tui
+namespace bleed
 
 priv fn qa_send_key(mut app: tui.TestApp<TuiMsg>, mut s: TuiAppState, code: u32, mods: u8) -> (tui.Action, bool) {
     let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
@@ -170,7 +170,7 @@ test "tui wide 120x38 renders full dashboard with zero layout or frame errors" {
     let app = tui.TestApp.new<TuiMsg>(120u16, 38u16)
     let _ = app.draw { mut v => draw_tui_app(mut s, mut v) }
 
-    assert app.contains("Agent Breakdown")
+    assert app.contains("bleed")
     assert app.contains("TOKENS")
     assert app.contains("SESSIONS")
     assert app.contains("MESSAGES")
@@ -256,7 +256,7 @@ test "tui tiny 40x14, 20x8, 10x5 distinct model names, and 16x14 DayInspector me
         s.range_idx = ri
         s.modal = .None
         let _ = app40.draw { mut v => draw_tui_app(mut s, mut v) }
-        assert app40.contains("Breakdown")
+        assert app40.contains("bleed")
         assert tui.lint_layout(app40.rt.view.decl, app40.rt.laid).is_empty()
         assert tui.audit_frame(app40.rt.view.decl, app40.rt.laid, app40.rt.grid).is_empty()
         qa_assert_no_border_overwrite(app40, 14u64)
