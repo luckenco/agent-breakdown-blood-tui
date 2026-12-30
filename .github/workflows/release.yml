@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions: {}
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - name: Resolve and validate version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          IS_TAG_PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          if [[ "$IS_TAG_PUSH" == "true" ]]; then
+            RAW_VERSION="${REF_NAME#v}"
+          else
+            RAW_VERSION="${INPUT_VERSION#v}"
+          fi
+
+          if [[ ! "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version '$RAW_VERSION' (expected semver like 0.1.0)."
+            exit 1
+          fi
+
+          printf 'version=%s\n' "$RAW_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'is_tag=%s\n' "$IS_TAG_PUSH" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Check and test
+        run: |
+          blood check
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+
+      - name: Build release archive
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist/stage
+          blood build --release -o dist/stage/bleed
+          chmod 755 dist/stage/bleed
+          dist/stage/bleed --help >/dev/null
+          ARCHIVE="bleed-${VERSION}-${TARGET}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/stage bleed
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+          cat "dist/${ARCHIVE}.sha256"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bleed-${{ matrix.target }}
+          path: |
+            dist/bleed-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/bleed-${{ needs.meta.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+
+  publish:
+    needs: [meta, build]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && cat ./*.sha256 > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+          FILES=(dist/bleed-*.tar.gz dist/SHA256SUMS)
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$REPO"
+          else
+            EXTRA_ARGS=()
+            if [[ "$TAG" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${FILES[@]}" \
+              --repo "$REPO" \
+              --title "bleed $TAG" \
+              --verify-tag \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
